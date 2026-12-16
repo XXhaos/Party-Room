@@ -2677,11 +2677,17 @@ class Orchestrator:
 
     async def queue_add(
         self, uri: str, track_hint: dict[str, Any] | None = None, *, position: str = "end"
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         uri = uri.strip()
-        if not uri.startswith("spotify:track:"):
-            raise ValueError("仅支持将单曲加入播放队列")
+        if not uri.startswith(("spotify:track:", "spotify:episode:")):
+            raise ValueError("仅支持将单曲或单集加入播放队列")
         meta = await self._resolve_track_meta(uri, track_hint)
+        # If no track is loaded at all, start playing immediately so the room isn't silent
+        if self.soloist.current_track is None and not self.custom_queue and self.soloist.is_configured:
+            await self.soloist.cmd_play(uri=uri)
+            await self.broadcast_bridge_state()
+            return self.get_combined_queue(), True
+
         item = {
             "qid": uuid.uuid4().hex[:10],
             "uri": uri,
@@ -2694,7 +2700,7 @@ class Orchestrator:
             self.custom_queue.append(item)
         self._save_shared_queue()
         await self.broadcast_bridge_state()
-        return self.get_combined_queue()
+        return self.get_combined_queue(), False
 
     async def queue_remove(self, qid: str, uri: str = "") -> dict[str, Any]:
         qid = qid.strip()
@@ -4126,12 +4132,19 @@ def create_app(orch: Orchestrator) -> web.Application:
     async def handle_queue_add(req: web.Request) -> web.Response:
         body = await req.json()
         try:
-            q = await orch.queue_add(
+            q, started = await orch.queue_add(
                 str(body.get("uri") or ""),
                 body.get("track") if isinstance(body.get("track"), dict) else None,
                 position=str(body.get("position") or "end"),
             )
-            return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
+            return json_fast_response(
+                req,
+                {
+                    "ok": True,
+                    "started_immediately": started,
+                    "queue": orch.img_cache.rewrite_payload(q),
+                },
+            )
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
 
