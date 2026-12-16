@@ -33,7 +33,17 @@
       justify-content: center;
       padding: calc(16px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px));
     }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background: radial-gradient(ellipse 85% 60% at 50% -5%, rgba(30, 215, 96, 0.18), rgba(30, 215, 96, 0.06) 45%, transparent 78%);
+    }
     .loader-view {
+      position: relative;
+      z-index: 1;
       text-align: center;
       display: flex;
       flex-direction: column;
@@ -74,6 +84,8 @@
     }
 
     .card {
+      position: relative;
+      z-index: 1;
       width: 100%;
       max-width: 400px;
       background: var(--card);
