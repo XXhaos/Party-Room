@@ -2411,12 +2411,11 @@
           <button class="share-icon-btn" onclick="closeQrModal()" title="关闭">×</button>
         </div>
         <div class="party-title">Party Room</div>
-        <div id="party-sub-lbl" class="party-sub">扫码进入 Party Room</div>
+        <div id="party-sub-lbl" class="party-sub">扫码进房，今晚你当 DJ 🎧</div>
 
         <!-- Unified Single Intelligent QR (always 1 QR code) -->
         <div id="single-qr-wrap">
           <div class="party-qr-box single"><img id="qr-img-single" src="/api/qrcode.svg" alt="Party Room QR" /></div>
-          <div id="share-smart-wifi-pill" class="party-qr-tag green" style="display:none; margin-top:10px;"></div>
         </div>
 
         <span id="share-url-text" style="display:none;"></span>
@@ -3680,23 +3679,10 @@
       document.getElementById('qr-img-single').src = '/api/qrcode.svg?t=' + ts;
 
       const box = document.getElementById('share-modal-box');
-      const subLbl = document.getElementById('party-sub-lbl');
-      const smartPill = document.getElementById('share-smart-wifi-pill');
       const clearBtn = document.getElementById('btn-clear-wifi');
 
       box.classList.remove('wide');
-      if (ws.configured && ws.ssid) {
-        subLbl.textContent = '已连 Wi-Fi 直进 · 未连自动引导连网';
-        if (smartPill) {
-          smartPill.textContent = `● 智能单码 · ${ws.ssid}`;
-          smartPill.style.display = 'inline-block';
-        }
-        clearBtn.style.display = 'inline-block';
-      } else {
-        subLbl.textContent = '扫码进入 Party Room';
-        if (smartPill) smartPill.style.display = 'none';
-        clearBtn.style.display = 'none';
-      }
+      clearBtn.style.display = (ws.configured && ws.ssid) ? 'inline-block' : 'none';
 
       document.getElementById('wifi-ssid-input').value = ws.ssid || '';
       document.getElementById('wifi-sec-input').value = ws.security || 'WPA';
