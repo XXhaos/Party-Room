@@ -247,6 +247,8 @@ class SoloistEngine:
         on_state_change_cb: Callable[[], Awaitable[None]],
         bridge: Any,
         on_auto_advance_cb: Callable[[str, str, str, str], Awaitable[bool]] | None = None,
+        lookup_track_cb: Callable[[str], dict[str, Any] | None] | None = None,
+        remember_track_cb: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.root_data_dir = data_dir
         self.config_path = data_dir / "soloist_config.json"
@@ -261,6 +263,8 @@ class SoloistEngine:
         self._get_proxy = get_proxy_cb
         self._on_state_change = on_state_change_cb
         self._on_auto_advance = on_auto_advance_cb
+        self._lookup_track = lookup_track_cb
+        self._remember_track = remember_track_cb
         self.bridge = bridge
         self._last_manual_cmd_mono: float = 0.0
 
@@ -863,7 +867,10 @@ class SoloistEngine:
 
             prev_uri = (self.current_track or {}).get("uri")
             if isinstance(ev.get("item"), dict) and ev["item"].get("uri"):
-                self.current_track = self._parse_entity_track(ev["item"])
+                parsed_cur = self._parse_entity_track(ev["item"])
+                if self.current_track and prev_uri == parsed_cur["uri"]:
+                    parsed_cur = self._merge_track_fields(parsed_cur, self.current_track)
+                self.current_track = parsed_cur
                 self.bridge.update_metadata(self.current_track)
 
             if isinstance(ev.get("position"), dict):
@@ -914,6 +921,8 @@ class SoloistEngine:
             if isinstance(ev.get("item"), dict) and ev["item"].get("uri"):
                 prev_uri = (self.current_track or {}).get("uri")
                 next_tr = self._parse_entity_track(ev["item"])
+                if self.current_track and prev_uri == next_tr["uri"]:
+                    next_tr = self._merge_track_fields(next_tr, self.current_track)
                 manual_recent = (time.monotonic() - self._last_manual_cmd_mono) < 1.2
                 if self.is_active and next_tr["uri"] != prev_uri and not manual_recent and self._on_auto_advance:
                     intercepted = await self._on_auto_advance(
@@ -992,6 +1001,26 @@ class SoloistEngine:
         self.repeat_track = rep == "track"
         self.repeat_context = rep in ("context", "track")
 
+    @staticmethod
+    def _merge_track_fields(primary: dict[str, Any], fallback: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(fallback, dict):
+            return primary
+        uri = str(primary.get("uri") or fallback.get("uri") or "")
+        out = dict(primary)
+        p_name = str(out.get("name") or "").strip()
+        f_name = str(fallback.get("name") or "").strip()
+        if (not p_name or p_name in ("加载中...", "未知曲目", uri.split(":")[-1])) and f_name and f_name not in ("加载中...", "未知曲目"):
+            out["name"] = f_name
+        if not out.get("artist_names") and fallback.get("artist_names"):
+            out["artist_names"] = list(fallback["artist_names"])
+        if not out.get("album_name") and fallback.get("album_name"):
+            out["album_name"] = str(fallback["album_name"])
+        if not out.get("album_cover_url") and fallback.get("album_cover_url"):
+            out["album_cover_url"] = str(fallback["album_cover_url"])
+        if int(out.get("duration") or 0) <= 0 and int(fallback.get("duration") or 0) > 0:
+            out["duration"] = int(fallback["duration"])
+        return out
+
     def _parse_entity_track(self, item: dict[str, Any]) -> dict[str, Any]:
         uri = str(item.get("uri") or "")
         dec = item.get("decorations") if isinstance(item.get("decorations"), dict) else {}
@@ -1035,7 +1064,7 @@ class SoloistEngine:
         pb = dec.get("playback") if isinstance(dec.get("playback"), dict) else {}
         dur_ms = int(pb.get("duration_ms") or 0)
         is_spoken = uri.startswith(("spotify:episode:", "spotify:chapter:"))
-        return {
+        parsed = {
             "uri": uri,
             "name": name,
             "artist_names": artists,
@@ -1046,6 +1075,15 @@ class SoloistEngine:
             "codec": ("ogg" if is_spoken else ("flac" if self.flac_enabled else "ogg")),
             "bitrate": (320 if (not self.flac_enabled or is_spoken) else 1000),
         }
+        if self._remember_track and name != "加载中..." and (artists or cover_url):
+            with contextlib.suppress(Exception):
+                self._remember_track(uri, parsed)
+        if self._lookup_track and (name == "加载中..." or not artists or not cover_url or dur_ms <= 0):
+            with contextlib.suppress(Exception):
+                cached = self._lookup_track(uri)
+                if cached:
+                    parsed = self._merge_track_fields(parsed, cached)
+        return parsed
 
     def current_position_ms(self) -> int:
         if self.playback_status != "playing":
@@ -1056,16 +1094,49 @@ class SoloistEngine:
         return min(dur, cur) if dur > 0 else cur
 
     # ============ HIGH-LEVEL PLAYER COMMANDS ============
+    def _optimistic_preseed_track(self, track_uri: str) -> None:
+        if not track_uri or not track_uri.startswith(("spotify:track:", "spotify:episode:")):
+            return
+        if not self._lookup_track:
+            return
+        cached = None
+        with contextlib.suppress(Exception):
+            cached = self._lookup_track(track_uri)
+        if not isinstance(cached, dict) or not cached.get("name"):
+            return
+        is_spoken = track_uri.startswith(("spotify:episode:", "spotify:chapter:"))
+        self.current_track = {
+            "uri": track_uri,
+            "name": str(cached.get("name") or ""),
+            "artist_names": list(cached.get("artist_names") or []),
+            "album_name": str(cached.get("album_name") or ""),
+            "album_cover_url": str(cached.get("album_cover_url") or ""),
+            "duration": int(cached.get("duration") or 0),
+            "position": 0,
+            "codec": ("ogg" if is_spoken else ("flac" if self.flac_enabled else "ogg")),
+            "bitrate": (320 if (not self.flac_enabled or is_spoken) else 1000),
+        }
+        self.pos_ms = 0
+        self.pos_ts_mono = time.monotonic()
+        self.playback_status = "buffering"
+        self.bridge.update_metadata(self.current_track)
+        asyncio.create_task(self._on_state_change())
+
     async def cmd_play(self, uri: str = "", skip_to_uri: str = "") -> None:
         self._last_manual_cmd_mono = time.monotonic()
         if not self.is_active:
             await self.send_cmd("activate", await_ack=True)
         target = skip_to_uri or uri
-        await self.bridge.on_track_transition_or_seek(buffering=True)
-        if target:
-            await self.send_cmd("play", uri=target)
-        else:
-            await self.send_cmd("play")
+        self._optimistic_preseed_track(target)
+        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        try:
+            if target:
+                await self.send_cmd("play", uri=target)
+            else:
+                await self.send_cmd("play")
+        finally:
+            with contextlib.suppress(Exception):
+                await flush_task
         asyncio.create_task(self.send_cmd("get_queue", limit=30))
 
     async def cmd_playpause(self) -> None:
@@ -1085,23 +1156,40 @@ class SoloistEngine:
 
     async def cmd_next(self, target_uri: str = "") -> None:
         self._last_manual_cmd_mono = time.monotonic()
-        await self.bridge.on_track_transition_or_seek(buffering=True)
         if target_uri:
-            await self.send_cmd("play", uri=target_uri)
-        else:
-            await self.send_cmd("skip_next")
+            self._optimistic_preseed_track(target_uri)
+        elif self.upcoming_queue:
+            nxt_u = str(self.upcoming_queue[0].get("uri") or "")
+            self._optimistic_preseed_track(nxt_u)
+        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        try:
+            if target_uri:
+                await self.send_cmd("play", uri=target_uri)
+            else:
+                await self.send_cmd("skip_next")
+        finally:
+            with contextlib.suppress(Exception):
+                await flush_task
         asyncio.create_task(self.send_cmd("get_queue", limit=30))
 
     async def cmd_prev(self) -> None:
         self._last_manual_cmd_mono = time.monotonic()
-        await self.bridge.on_track_transition_or_seek(buffering=True)
-        await self.send_cmd("skip_prev")
+        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        try:
+            await self.send_cmd("skip_prev")
+        finally:
+            with contextlib.suppress(Exception):
+                await flush_task
 
     async def cmd_seek(self, position_ms: int) -> None:
         self.pos_ms = max(0, int(position_ms))
         self.pos_ts_mono = time.monotonic()
-        await self.bridge.on_track_transition_or_seek(buffering=True)
-        await self.send_cmd("seek", position_ms=self.pos_ms)
+        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        try:
+            await self.send_cmd("seek", position_ms=self.pos_ms)
+        finally:
+            with contextlib.suppress(Exception):
+                await flush_task
 
     async def cmd_shuffle(self, enabled: bool) -> None:
         await self.send_cmd("set_shuffle", enabled=bool(enabled))

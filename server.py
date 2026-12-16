@@ -75,6 +75,7 @@ WEB_ENABLE_PORT_80 = os.environ.get("WEB_ENABLE_PORT_80", "0") in ("1", "true", 
 HOST_ROUTER_IP = os.environ.get("HOST_ROUTER_IP", "10.11.30.1")
 NETWORK_CONFIG_PATH = DATA_DIR / "network.json"
 PROFILE_CACHE_PATH = DATA_DIR / "profile_cache.json"
+HOME_CACHE_PATH = DATA_DIR / "home_feed_cache.json"
 SHARED_QUEUE_PATH = DATA_DIR / "shared_queue.json"
 WIFI_SHARE_PATH = DATA_DIR / "wifi_share.json"
 VOLUME_STATE_PATH = DATA_DIR / "volume_state.json"
@@ -97,7 +98,7 @@ DEFAULT_HOME_QUERY_HASH = "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a591
 HOME_CACHE_TTL_SECONDS = 600.0        # 10 min on-demand cache (zero background polling)
 HOME_MIN_REFRESH_INTERVAL = 20.0      # Min 20s cooldown between manual upstream refreshes
 TOKEN_CACHE_TTL_SECONDS = 3000.0      # Cache Login5 bearer token for 50 min (valid 60 min)
-IDLE_DISCONNECT_SECONDS = 600.0       # Free speaker AirPlay session after 10 min paused
+IDLE_DISCONNECT_SECONDS = 1800.0      # Keep JBL AirPlay 2 PTP session warm for 30 min paused
 MAX_PREBUFFER_BYTES = 44100 * 4 * 2   # Max 2s s16le stereo prebuffer during cold connect
 MAX_STDIN_BACKLOG_BYTES = 512 * 1024  # 512 KB backpressure guard on cliairplay pipe
 LOG_DIR = DATA_DIR / "logs"
@@ -535,25 +536,27 @@ class NetworkManager:
             subprocess.run(["redsocks", "-c", str(rs_conf)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # Reconcile container-private OUTPUT NAT rules (bypassing LAN, loopback, multicast & proxy IP)
+        # Reconcile container-private OUTPUT NAT rules only when changed or missing (zero periodic table flush)
         with contextlib.suppress(Exception):
-            subprocess.run(["iptables", "-t", "nat", "-N", "REDSOCKS"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["iptables", "-t", "nat", "-F", "REDSOCKS"], check=True)
-            for cidr in (
-                f"{phost_ip}/32", "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8",
-                "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
-            ):
-                subprocess.run(["iptables", "-t", "nat", "-A", "REDSOCKS", "-d", cidr, "-j", "RETURN"], check=True)
-            subprocess.run(
-                ["iptables", "-t", "nat", "-A", "REDSOCKS", "-p", "tcp", "-j", "REDIRECT", "--to-ports", "12345"],
-                check=True,
-            )
-            if subprocess.run(
+            jump_present = subprocess.run(
                 ["iptables", "-t", "nat", "-C", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            ).returncode != 0:
-                subprocess.run(["iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"], check=True)
+            ).returncode == 0
+            if need_reload or not rs_alive or not jump_present:
+                subprocess.run(["iptables", "-t", "nat", "-N", "REDSOCKS"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["iptables", "-t", "nat", "-F", "REDSOCKS"], check=True)
+                for cidr in (
+                    f"{phost_ip}/32", "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8",
+                    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+                ):
+                    subprocess.run(["iptables", "-t", "nat", "-A", "REDSOCKS", "-d", cidr, "-j", "RETURN"], check=True)
+                subprocess.run(
+                    ["iptables", "-t", "nat", "-A", "REDSOCKS", "-p", "tcp", "-j", "REDIRECT", "--to-ports", "12345"],
+                    check=True,
+                )
+                if not jump_present:
+                    subprocess.run(["iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"], check=True)
 
     def status_dict(self) -> dict[str, Any]:
         lan_ip, iface = get_lan_ip_and_iface(self.config.get("jbl_ip", DEFAULT_JBL_IP))
@@ -963,15 +966,15 @@ class AirPlayBridge:
                     self._bytes_fed_since_flush += len(self._prebuffer)
                     self._prebuffer.clear()
 
-                # Wait briefly until first audio frames reach cliairplay
+                # Wait briefly until first 20ms audio frame block (3528 bytes) reaches cliairplay
                 t0 = time.monotonic()
-                while self._bytes_fed_since_flush < 4096 and (time.monotonic() - t0) < 1.2:
+                while self._bytes_fed_since_flush < 3528 and (time.monotonic() - t0) < 0.8:
                     if gen != self._generation or not self.want_playing:
                         return
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.015)
 
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self.audio_ready_ev.wait(), timeout=0.18)
+                    await asyncio.wait_for(self.audio_ready_ev.wait(), timeout=0.08)
 
                 if gen != self._generation or not self.want_playing:
                     return
@@ -1261,6 +1264,12 @@ class Orchestrator:
     def __init__(self) -> None:
         self.net = NetworkManager()
         self.bridge = AirPlayBridge(self)
+        self.catalog = SpotifyCatalogClient(
+            state_file=LIBRESPOT_DIR / 'state.json',
+            bak_file=LIBRESPOT_DIR / 'state.json.bak',
+            cache_file=DATA_DIR / 'track_meta_cache.json',
+            get_proxy_cb=lambda: self.net.effective_proxy_url,
+        )
         self.soloist = SoloistEngine(
             data_dir=DATA_DIR,
             run_dir=RUN_DIR,
@@ -1269,12 +1278,8 @@ class Orchestrator:
             on_state_change_cb=self.broadcast_bridge_state,
             bridge=self.bridge,
             on_auto_advance_cb=self._on_soloist_auto_advance,
-        )
-        self.catalog = SpotifyCatalogClient(
-            state_file=LIBRESPOT_DIR / 'state.json',
-            bak_file=LIBRESPOT_DIR / 'state.json.bak',
-            cache_file=DATA_DIR / 'track_meta_cache.json',
-            get_proxy_cb=lambda: self.net.effective_proxy_url,
+            lookup_track_cb=self.catalog.get_cached_track_sync,
+            remember_track_cb=self.catalog.remember_track_sync,
         )
         self.tls = CloudflareAcmeTlsManager(
             data_dir=DATA_DIR,
@@ -1307,14 +1312,19 @@ class Orchestrator:
         }
         self._net_health: dict[str, Any] = self._initial_net_health()
         self._net_probe_lock = asyncio.Lock()
-        self._load_persistent_aux_state()
         self._home_query_hash: str = DEFAULT_HOME_QUERY_HASH
         self._home_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._home_refreshing_facets: set[str] = set()
         self._home_fetch_lock = asyncio.Lock()
         self._home_backoff_until: float = 0.0
+        self._load_persistent_aux_state()
         self._token_lock = asyncio.Lock()
         self._cached_token: str = ""
         self._cached_token_exp: float = 0.0
+        self._inflight_meta_uris: set[str] = set()
+        self._failed_meta_ts: dict[str, float] = {}
+        self._last_lru_flush_mono: float = 0.0
+        self._last_prefetched_lyrics_uri: str = ""
 
     @staticmethod
     def _is_valid_state_obj(obj: Any) -> bool:
@@ -1443,12 +1453,21 @@ class Orchestrator:
         self.bridge.setup_fifos()
         self.write_librespot_config()
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=14))
+        asyncio.create_task(self._prewarm_catalog_auth())
         await self.soloist.start()
         self._sup_tasks = [
             asyncio.create_task(self._supervise_librespot()),
             asyncio.create_task(self._poll_auth_and_status()),
             asyncio.create_task(self._watch_network_health()),
         ]
+
+    async def _prewarm_catalog_auth(self) -> None:
+        with contextlib.suppress(Exception):
+            asyncio.get_running_loop().run_in_executor(None, _prewarm_logo_assets_sync)
+        with contextlib.suppress(Exception):
+            if self.catalog.read_stored_credentials() is not None:
+                await self.catalog.get_tokens()
+                await self._fetch_and_store_spotify_home("", force_refresh=False)
 
     async def stop(self) -> None:
         self.shutting_down = True
@@ -1760,6 +1779,28 @@ class Orchestrator:
                         "hide_plain_pwd": bool(wobj.get("hide_plain_pwd", False)),
                     }
 
+        if HOME_CACHE_PATH.exists():
+            with contextlib.suppress(Exception):
+                hobj = json.loads(HOME_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(hobj, dict):
+                    now_m = time.monotonic()
+                    now_wall = int(time.time())
+                    for fk, fv in hobj.items():
+                        if isinstance(fv, dict) and fv.get("authenticated") and fv.get("sections"):
+                            fetched_wall = int(fv.get("fetched_at") or 0)
+                            wall_age = max(0, now_wall - fetched_wall) if fetched_wall > 0 else 3600
+                            self._home_cache[str(fk)] = (now_m - wall_age, fv)
+
+    def _save_home_cache_sync(self) -> None:
+        with contextlib.suppress(Exception):
+            serializable = {
+                k: v[1]
+                for k, v in self._home_cache.items()
+                if isinstance(v, tuple) and len(v) == 2 and isinstance(v[1], dict) and v[1].get("authenticated")
+            }
+            if serializable:
+                self._save_json_atomic(HOME_CACHE_PATH, serializable, mode=0o600)
+
     def _save_shared_queue(self) -> None:
         with contextlib.suppress(Exception):
             self._save_json_atomic(SHARED_QUEUE_PATH, self.custom_queue[:100], mode=0o600)
@@ -1821,8 +1862,253 @@ class Orchestrator:
             except Exception as exc:
                 log.debug("Profile avatar sync skipped: %s", exc)
 
+    # ============ FAST TRACK METADATA OVERLAY & CONCURRENT BACKFILL ============
+    @staticmethod
+    def _is_track_incomplete(tr: dict[str, Any] | None, uri: str = "") -> bool:
+        if not isinstance(tr, dict):
+            return True
+        u = str(uri or tr.get("uri") or "")
+        name = str(tr.get("name") or "").strip()
+        if not name or name in ("加载中...", "未知曲目") or (u and name == u.split(":")[-1]):
+            return True
+        if not tr.get("artist_names") or not tr.get("album_cover_url"):
+            return True
+        return False
+
+    @staticmethod
+    def _apply_meta_to_track_dict(target: dict[str, Any], meta: dict[str, Any]) -> bool:
+        changed = False
+        u = str(target.get("uri") or meta.get("uri") or "")
+        cur_name = str(target.get("name") or "").strip()
+        new_name = str(meta.get("name") or "").strip()
+        if (not cur_name or cur_name in ("加载中...", "未知曲目") or (u and cur_name == u.split(":")[-1])) and new_name and new_name not in ("加载中...", "未知曲目"):
+            target["name"] = new_name
+            changed = True
+        if not target.get("artist_names") and meta.get("artist_names"):
+            target["artist_names"] = list(meta["artist_names"])
+            changed = True
+        if not target.get("album_name") and meta.get("album_name"):
+            target["album_name"] = str(meta["album_name"])
+            changed = True
+        if not target.get("album_cover_url") and meta.get("album_cover_url"):
+            target["album_cover_url"] = str(meta["album_cover_url"])
+            changed = True
+        if int(target.get("duration") or 0) <= 0 and int(meta.get("duration") or 0) > 0:
+            target["duration"] = int(meta["duration"])
+            changed = True
+        return changed
+
+    def _overlay_cached_metadata_sync(self) -> bool:
+        any_changed = False
+        cur = self.soloist.current_track
+        if isinstance(cur, dict) and cur.get("uri"):
+            cu = str(cur["uri"])
+            if not self._is_track_incomplete(cur, cu):
+                self.catalog.remember_track_sync(cu, cur)
+            else:
+                cached = self.catalog.get_cached_track_sync(cu)
+                if cached and self._apply_meta_to_track_dict(cur, cached):
+                    self.bridge.update_metadata(cur)
+                    any_changed = True
+
+        for entry in self.custom_queue:
+            u = str(entry.get("uri") or "")
+            tr = entry.get("track")
+            if not isinstance(tr, dict):
+                tr = {"uri": u, "name": "加载中...", "artist_names": []}
+                entry["track"] = tr
+            if not self._is_track_incomplete(tr, u):
+                self.catalog.remember_track_sync(u, tr)
+            else:
+                cached = self.catalog.get_cached_track_sync(u)
+                if cached and self._apply_meta_to_track_dict(tr, cached):
+                    any_changed = True
+
+        for entry in self.soloist.upcoming_queue:
+            u = str(entry.get("uri") or "")
+            tr = entry.get("track")
+            if not isinstance(tr, dict):
+                tr = {"uri": u, "name": "加载中...", "artist_names": []}
+                entry["track"] = tr
+            if not self._is_track_incomplete(tr, u):
+                self.catalog.remember_track_sync(u, tr)
+            else:
+                cached = self.catalog.get_cached_track_sync(u)
+                if cached and self._apply_meta_to_track_dict(tr, cached):
+                    any_changed = True
+
+        if self.catalog._lru_dirty and (time.monotonic() - self._last_lru_flush_mono) > 3.0:
+            self._last_lru_flush_mono = time.monotonic()
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().run_in_executor(None, self.catalog.flush_track_cache_sync)
+        return any_changed
+
+    def _ensure_metadata_backfill_scheduled(self) -> None:
+        self._overlay_cached_metadata_sync()
+        if self.shutting_down or self.catalog.read_stored_credentials() is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        now = time.monotonic()
+        cur_missing = ""
+        cur = self.soloist.current_track
+        if isinstance(cur, dict):
+            cu = str(cur.get("uri") or "")
+            if (
+                cu.startswith(("spotify:track:", "spotify:episode:"))
+                and self._is_track_incomplete(cur, cu)
+                and cu not in self._inflight_meta_uris
+                and (now - self._failed_meta_ts.get(cu, 0.0)) >= 12.0
+            ):
+                cur_missing = cu
+
+        queue_missing: list[str] = []
+        seen: set[str] = {cur_missing} if cur_missing else set()
+        for seq in (self.custom_queue, self.soloist.upcoming_queue):
+            for entry in seq:
+                u = str(entry.get("uri") or "")
+                if (
+                    not u
+                    or u in seen
+                    or not u.startswith(("spotify:track:", "spotify:episode:"))
+                    or u in self._inflight_meta_uris
+                    or (now - self._failed_meta_ts.get(u, 0.0)) < 12.0
+                ):
+                    continue
+                if self._is_track_incomplete(entry.get("track"), u):
+                    seen.add(u)
+                    queue_missing.append(u)
+
+        if not cur_missing and not queue_missing:
+            return
+
+        if cur_missing:
+            self._inflight_meta_uris.add(cur_missing)
+        for u in queue_missing:
+            self._inflight_meta_uris.add(u)
+        loop.create_task(self._backfill_missing_metadata(cur_missing, queue_missing))
+
+    async def _backfill_missing_metadata(self, cur_uri: str, queue_uris: list[str]) -> None:
+        try:
+            # Stage 1 (Priority 0): Resolve active playing song immediately (<150ms) & push
+            if cur_uri:
+                cur_meta: dict[str, Any] | None = None
+                with contextlib.suppress(Exception):
+                    cur_meta = await self.catalog.fetch_single_track_meta(cur_uri)
+                if cur_meta and cur_meta.get("name"):
+                    self._failed_meta_ts.pop(cur_uri, None)
+                    patched_cur = False
+                    if isinstance(self.soloist.current_track, dict) and self.soloist.current_track.get("uri") == cur_uri:
+                        if self._apply_meta_to_track_dict(self.soloist.current_track, cur_meta):
+                            self.bridge.update_metadata(self.soloist.current_track)
+                            patched_cur = True
+                    for seq in (self.custom_queue, self.soloist.upcoming_queue):
+                        for entry in seq:
+                            if entry.get("uri") == cur_uri and isinstance(entry.get("track"), dict):
+                                if self._apply_meta_to_track_dict(entry["track"], cur_meta):
+                                    patched_cur = True
+                    if patched_cur:
+                        await self.broadcast(self.snapshot_payload(_trigger_backfill=False))
+                else:
+                    self._failed_meta_ts[cur_uri] = time.monotonic()
+
+            # Stage 2 (Priority 1): Concurrently resolve all remaining queue tracks (14-way parallel)
+            if queue_uris:
+                resolved_list: list[dict[str, Any]] = []
+                with contextlib.suppress(Exception):
+                    resolved_list = await self.catalog.batch_resolve_tracks(queue_uris)
+                resolved_map = {
+                    str(it["uri"]): it["track"]
+                    for it in resolved_list
+                    if isinstance(it, dict) and it.get("uri") and isinstance(it.get("track"), dict)
+                }
+                now_done = time.monotonic()
+                for u in queue_uris:
+                    if u in resolved_map:
+                        self._failed_meta_ts.pop(u, None)
+                    else:
+                        self._failed_meta_ts[u] = now_done
+
+                if resolved_map:
+                    patched_q = False
+                    cq_dirty = False
+                    if isinstance(self.soloist.current_track, dict):
+                        cu2 = str(self.soloist.current_track.get("uri") or "")
+                        if cu2 in resolved_map and self._apply_meta_to_track_dict(self.soloist.current_track, resolved_map[cu2]):
+                            self.bridge.update_metadata(self.soloist.current_track)
+                            patched_q = True
+                    for entry in self.custom_queue:
+                        u = str(entry.get("uri") or "")
+                        if u in resolved_map and isinstance(entry.get("track"), dict):
+                            if self._apply_meta_to_track_dict(entry["track"], resolved_map[u]):
+                                patched_q = True
+                                cq_dirty = True
+                    for entry in self.soloist.upcoming_queue:
+                        u = str(entry.get("uri") or "")
+                        if u in resolved_map and isinstance(entry.get("track"), dict):
+                            if self._apply_meta_to_track_dict(entry["track"], resolved_map[u]):
+                                patched_q = True
+                    if cq_dirty:
+                        self._save_shared_queue()
+                    self._last_lru_flush_mono = time.monotonic()
+                    await asyncio.to_thread(self.catalog.flush_track_cache_sync)
+                    if patched_q:
+                        await self.broadcast(self.snapshot_payload(_trigger_backfill=False))
+        finally:
+            if cur_uri:
+                self._inflight_meta_uris.discard(cur_uri)
+            for u in queue_uris:
+                self._inflight_meta_uris.discard(u)
+
+    def _maybe_prefetch_active_lyrics(self) -> None:
+        cur = self.soloist.current_track
+        if not isinstance(cur, dict):
+            return
+        cu = str(cur.get("uri") or "")
+        if not cu or cu == self._last_prefetched_lyrics_uri or self._is_track_incomplete(cur, cu):
+            return
+        self._last_prefetched_lyrics_uri = cu
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().create_task(self._prefetch_lyrics_bg(dict(cur)))
+
+    async def _prefetch_lyrics_bg(self, tr: dict[str, Any]) -> None:
+        with contextlib.suppress(Exception):
+            await self.catalog.fetch_track_lyrics(
+                uri=str(tr.get("uri") or ""),
+                name=str(tr.get("name") or ""),
+                artist=", ".join(str(a) for a in (tr.get("artist_names") or []) if a),
+                album=str(tr.get("album_name") or ""),
+                duration_ms=int(tr.get("duration") or 0),
+            )
+
+    async def ensure_active_track_ready(self, timeout: float = 0.9) -> None:
+        """
+        Guarantee first WebSocket / HTTP snapshot on page entry NEVER shows '加载中...'
+        for the currently playing track even right after a cold Soloist session restore.
+        """
+        self._overlay_cached_metadata_sync()
+        cur = self.soloist.current_track
+        if isinstance(cur, dict):
+            cu = str(cur.get("uri") or "")
+            if (
+                cu.startswith(("spotify:track:", "spotify:episode:"))
+                and self._is_track_incomplete(cur, cu)
+                and self.catalog.read_stored_credentials() is not None
+            ):
+                with contextlib.suppress(Exception):
+                    meta = await asyncio.wait_for(self.catalog.fetch_single_track_meta(cu), timeout=timeout)
+                    if meta and meta.get("name") and isinstance(self.soloist.current_track, dict):
+                        if self.soloist.current_track.get("uri") == cu:
+                            if self._apply_meta_to_track_dict(self.soloist.current_track, meta):
+                                self.bridge.update_metadata(self.soloist.current_track)
+        self._maybe_prefetch_active_lyrics()
+
     # ============ SERVER-AUTHORITATIVE SHARED QUEUE ============
     def get_combined_queue(self) -> dict[str, Any]:
+        self._overlay_cached_metadata_sync()
         cur_tr = self.soloist.current_track
         cur = {"uri": cur_tr["uri"], "track": cur_tr} if cur_tr else None
         out: list[dict[str, Any]] = []
@@ -2194,7 +2480,12 @@ class Orchestrator:
             return self.display_name or "Spotify 已登录"
         return raw_uid
 
-    def snapshot_payload(self) -> dict[str, Any]:
+    def snapshot_payload(self, *, _trigger_backfill: bool = True) -> dict[str, Any]:
+        if _trigger_backfill:
+            self._ensure_metadata_backfill_scheduled()
+        else:
+            self._overlay_cached_metadata_sync()
+        self._maybe_prefetch_active_lyrics()
         net_st = self.net.status_dict()["runtime"]
         safe_fb = self._safe_username(self._catalog_username)
         playback_st = self.soloist.playback_status_dict(fallback_username=safe_fb)
@@ -2279,16 +2570,10 @@ class Orchestrator:
     async def _post_external_json(
         self, url: str, *, json_body: dict[str, Any], headers: dict[str, str], proxy_url: str | None
     ) -> tuple[int, str]:
-        if proxy_url and ProxyConnector is not None:
-            connector = ProxyConnector.from_url(proxy_url, rdns=True)
-            async with aiohttp.ClientSession(
-                connector=connector, timeout=aiohttp.ClientTimeout(total=12)
-            ) as sess:
-                async with sess.post(url, json=json_body, headers=headers) as resp:
-                    return resp.status, await resp.text()
-        assert self.http_session is not None
-        http_proxy = proxy_url if (proxy_url and proxy_url.startswith(("http://", "https://"))) else None
-        async with self.http_session.post(url, json=json_body, headers=headers, proxy=http_proxy) as resp:
+        # Reuse persistent warm keep-alive connection pool from SpotifyCatalogClient
+        sess, hp = await self.catalog._get_session()
+        eff_hp = hp if hp is not None else (proxy_url if (proxy_url and proxy_url.startswith(("http://", "https://"))) else None)
+        async with sess.post(url, json=json_body, headers=headers, proxy=eff_hp) as resp:
             return resp.status, await resp.text()
 
     async def test_connectivity(self, candidate_raw: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2364,12 +2649,32 @@ class Orchestrator:
     async def fetch_spotify_home(self, facet: str = "", force_refresh: bool = False) -> dict[str, Any]:
         """
         Fetch personalized official Spotify Home recommendations via Pathfinder GraphQL.
-        Compliance & stability safeguards:
-          - Purely on-demand (0 background cron requests when UI is closed)
-          - Single-flight lock deduplicates concurrent LAN browser opens
-          - 10-minute server cache + 20s minimum manual refresh cooldown
-          - Automatic 120s backoff & stale-cache fallback on HTTP 429 or transient errors
+        Fast Stale-While-Revalidate (SWR) + disk persistence:
+          - Fresh cache (<10m): returns in <1ms
+          - Stale cache (>=10m, non-forced): returns cached shelves immediately (<1ms) & refreshes in background
+          - Manual refresh (`换一批`): fetches fresh shelves synchronously (respecting 20s cooldown)
         """
+        facet = facet.strip()
+        now = time.monotonic()
+        cached_entry = self._home_cache.get(facet)
+        if cached_entry is not None and not force_refresh:
+            ts, cached_payload = cached_entry
+            if (now - ts) >= HOME_CACHE_TTL_SECONDS and now >= self._home_backoff_until:
+                if facet not in self._home_refreshing_facets:
+                    self._home_refreshing_facets.add(facet)
+                    asyncio.create_task(self._refresh_home_bg(facet))
+            return cached_payload
+        return await self._fetch_and_store_spotify_home(facet, force_refresh=force_refresh)
+
+    async def _refresh_home_bg(self, facet: str) -> None:
+        try:
+            await self._fetch_and_store_spotify_home(facet, force_refresh=True)
+        except Exception as exc:
+            log.debug("Background Home SWR refresh skipped (%s): %s", facet, exc)
+        finally:
+            self._home_refreshing_facets.discard(facet)
+
+    async def _fetch_and_store_spotify_home(self, facet: str = "", force_refresh: bool = False) -> dict[str, Any]:
         facet = facet.strip()
         async with self._home_fetch_lock:
             now = time.monotonic()
@@ -2430,7 +2735,7 @@ class Orchestrator:
                         }
                     },
                 }
-                _, eff_proxy = await asyncio.to_thread(self.net.apply_routing_and_proxy_sync)
+                eff_proxy = self.net.effective_proxy_url
                 status_code, txt = await self._post_external_json(
                     SPOTIFY_PATHFINDER_URL, json_body=req_body, headers=headers, proxy_url=eff_proxy
                 )
@@ -2581,6 +2886,7 @@ class Orchestrator:
                 "fetched_at": int(time.time()),
             }
             self._home_cache[facet] = (time.monotonic(), result)
+            asyncio.get_running_loop().run_in_executor(None, self._save_home_cache_sync)
             return result
 
     async def proxy_librespot(
@@ -2600,16 +2906,14 @@ class Orchestrator:
 BRAND_LOGO_A_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
     '<defs>'
-    '<linearGradient id="gEmA" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">'
+    '<linearGradient id="gEmA" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse">'
     '<stop stop-color="#25E86B"/>'
-    '<stop offset="1" stop-color="#13AE4B"/>'
+    '<stop offset="1" stop-color="#15B850"/>'
     '</linearGradient>'
     '</defs>'
-    '<rect width="64" height="64" rx="15" fill="#111114"/>'
-    '<rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="rgba(255,255,255,0.09)" stroke-width="1.5"/>'
-    '<rect x="15" y="25" width="7.5" height="18" rx="3.75" fill="url(#gEmA)"/>'
-    '<rect x="28.25" y="15" width="7.5" height="34" rx="3.75" fill="url(#gEmA)"/>'
-    '<rect x="41.5" y="21" width="7.5" height="24" rx="3.75" fill="url(#gEmA)"/>'
+    '<rect x="8" y="21" width="11" height="26" rx="5.5" fill="url(#gEmA)"/>'
+    '<rect x="26.5" y="7" width="11" height="50" rx="5.5" fill="url(#gEmA)"/>'
+    '<rect x="45" y="15" width="11" height="36" rx="5.5" fill="url(#gEmA)"/>'
     '</svg>'
 )
 APPLE_TOUCH_ICON_SVG = BRAND_LOGO_A_SVG
@@ -2626,68 +2930,58 @@ def _sd_round_rect(px: float, py: float, cx: float, cy: float, hw: float, hh: fl
     return outside + inside - r
 
 
-def build_logo_a_png(size: int = 180, *, opaque_corners: bool = True) -> bytes:
+def build_logo_a_png(size: int = 180, *, opaque_corners: bool = False) -> bytes:
     """
     Zero-dependency (pure stdlib `zlib` + `struct`) 4x4 supersampled RGBA PNG renderer
-    for Logo Style A (Pulse Equalizer: #111114 squircle + 3 golden-ratio emerald bars).
+    for Bare Transparent Logo Style A (3 golden-ratio rounded emerald bars on 100% transparent background).
     """
-    key = (size, opaque_corners)
+    key = (size, False)
     if key in _CACHED_LOGO_PNGS:
         return _CACHED_LOGO_PNGS[key]
 
     bars = (
-        (18.75, 34.0, 3.75, 9.0, 3.75),
-        (32.00, 32.0, 3.75, 17.0, 3.75),
-        (45.25, 33.0, 3.75, 12.0, 3.75),
+        (13.5, 34.0, 5.5, 13.0, 5.5),
+        (32.0, 32.0, 5.5, 25.0, 5.5),
+        (50.5, 33.0, 5.5, 18.0, 5.5),
     )
     scale = 64.0 / size
     aa = 0.55 * scale
+    cull_dist = aa * 2.6
     sub_offsets = (-0.375, -0.125, 0.125, 0.375)
 
     raw_rows = bytearray()
     for y in range(size):
         raw_rows.append(0)
+        cy_center = (y + 0.5) * scale
         for x in range(size):
+            cx_center = (x + 0.5) * scale
+            d_coarse = min(
+                _sd_round_rect(cx_center, cy_center, bcx, bcy, bhw, bhh, br)
+                for bcx, bcy, bhw, bhh, br in bars
+            )
+            if d_coarse > cull_dist:
+                raw_rows.extend((0, 0, 0, 0))
+                continue
+
             acc_r = acc_g = acc_b = acc_a = 0.0
             for oy in sub_offsets:
                 gy = (y + 0.5 + oy) * scale
                 for ox in sub_offsets:
                     gx = (x + 0.5 + ox) * scale
-
-                    d_bg = _sd_round_rect(gx, gy, 32.0, 32.0, 32.0, 32.0, 15.0)
-                    if not opaque_corners and d_bg > aa:
-                        continue
-                    bg_a = 1.0 if opaque_corners else max(0.0, min(1.0, 0.5 - d_bg / (2.0 * aa)))
-
-                    # Base #111114 + subtle inner border at 0.75px..1.5px inside squircle
-                    pr, pg, pb = 17.0, 17.0, 20.0
-                    if -1.6 <= d_bg <= 0.0:
-                        ring_w = 1.0 - abs(d_bg + 0.75) / 0.85
-                        if ring_w > 0.0:
-                            rw = 0.09 * ring_w
-                            pr = pr * (1.0 - rw) + 255.0 * rw
-                            pg = pg * (1.0 - rw) + 255.0 * rw
-                            pb = pb * (1.0 - rw) + 255.0 * rw
-
-                    # 3 rounded equalizer bars
                     d_bar = min(
                         _sd_round_rect(gx, gy, bcx, bcy, bhw, bhh, br)
                         for bcx, bcy, bhw, bhh, br in bars
                     )
                     if d_bar < aa:
-                        bar_cov = max(0.0, min(1.0, 0.5 - d_bar / (2.0 * aa)))
-                        t = max(0.0, min(1.0, ((gx - 12.0) * 40.0 + (gy - 8.0) * 48.0) / 3904.0))
-                        er = 37.0 + (19.0 - 37.0) * t
-                        eg = 232.0 + (174.0 - 232.0) * t
-                        eb = 107.0 + (75.0 - 107.0) * t
-                        pr = pr * (1.0 - bar_cov) + er * bar_cov
-                        pg = pg * (1.0 - bar_cov) + eg * bar_cov
-                        pb = pb * (1.0 - bar_cov) + eb * bar_cov
-
-                    acc_r += pr * bg_a
-                    acc_g += pg * bg_a
-                    acc_b += pb * bg_a
-                    acc_a += bg_a
+                        cov = max(0.0, min(1.0, 0.5 - d_bar / (2.0 * aa)))
+                        t = max(0.0, min(1.0, ((gx - 10.0) * 44.0 + (gy - 6.0) * 52.0) / 4640.0))
+                        er = 37.0 + (21.0 - 37.0) * t
+                        eg = 232.0 + (184.0 - 232.0) * t
+                        eb = 107.0 + (80.0 - 107.0) * t
+                        acc_r += er * cov
+                        acc_g += eg * cov
+                        acc_b += eb * cov
+                        acc_a += cov
 
             if acc_a <= 1e-6:
                 raw_rows.extend((0, 0, 0, 0))
@@ -2720,7 +3014,7 @@ def build_logo_a_png(size: int = 180, *, opaque_corners: bool = True) -> bytes:
 
 
 def build_apple_touch_icon_png(size: int = 180) -> bytes:
-    return build_logo_a_png(size, opaque_corners=True)
+    return build_logo_a_png(size, opaque_corners=False)
 
 
 def build_favicon_ico() -> bytes:
@@ -2732,6 +3026,11 @@ def build_favicon_ico() -> bytes:
     ico_entry = struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(png32), 6 + 16)
     _CACHED_FAVICON_ICO = ico_header + ico_entry + png32
     return _CACHED_FAVICON_ICO
+
+
+def _prewarm_logo_assets_sync() -> None:
+    build_favicon_ico()
+    build_apple_touch_icon_png(180)
 
 
 def create_app(orch: Orchestrator) -> web.Application:
@@ -2768,6 +3067,7 @@ def create_app(orch: Orchestrator) -> web.Application:
         ws = web.WebSocketResponse(heartbeat=25)
         await ws.prepare(req)
         orch.ws_clients.add(ws)
+        await orch.ensure_active_track_ready(timeout=0.9)
         await ws.send_str(json.dumps(orch.snapshot_payload(), ensure_ascii=False))
         try:
             async for _ in ws:
@@ -2778,6 +3078,7 @@ def create_app(orch: Orchestrator) -> web.Application:
 
     async def handle_snapshot(_req: web.Request) -> web.Response:
         await orch.refresh_status()
+        await orch.ensure_active_track_ready(timeout=0.9)
         return web.json_response(orch.snapshot_payload())
 
     async def handle_ping(_req: web.Request) -> web.Response:
@@ -2895,16 +3196,16 @@ def create_app(orch: Orchestrator) -> web.Application:
             "categories": ["music", "entertainment"],
             "icons": [
                 {
-                    "src": "/favicon.svg?v=a1",
+                    "src": "/favicon.svg?v=a2",
                     "sizes": "any",
                     "type": "image/svg+xml",
                     "purpose": "any",
                 },
                 {
-                    "src": "/apple-touch-icon.png?v=a1",
+                    "src": "/apple-touch-icon.png?v=a2",
                     "sizes": "180x180",
                     "type": "image/png",
-                    "purpose": "any maskable",
+                    "purpose": "any",
                 },
             ],
         }
@@ -2986,6 +3287,7 @@ def create_app(orch: Orchestrator) -> web.Application:
         return web.json_response({"ok": True, "volume": vol})
 
     async def handle_player_queue(_req: web.Request) -> web.Response:
+        orch._ensure_metadata_backfill_scheduled()
         return web.json_response(orch.get_combined_queue())
 
     async def handle_queue_add(req: web.Request) -> web.Response:
@@ -3119,35 +3421,54 @@ def create_app(orch: Orchestrator) -> web.Application:
             log.warning("Direct context_tracks failed for %s: %s", uri, e)
             return web.json_response({"error": str(e)}, status=502)
 
+    async def handle_lyrics(req: web.Request) -> web.Response:
+        uri = req.query.get("uri", "").strip()
+        name = req.query.get("name", "").strip()
+        artist = req.query.get("artist", "").strip()
+        album = req.query.get("album", "").strip()
+        dur_raw = req.query.get("duration", "0").strip()
+        dur_ms = int(dur_raw) if dur_raw.isdigit() else 0
+
+        cur = orch.soloist.current_track
+        if isinstance(cur, dict) and ((not uri and not name) or (uri and cur.get("uri") == uri)):
+            uri = uri or str(cur.get("uri") or "")
+            if not name:
+                name = str(cur.get("name") or "")
+            if not artist and cur.get("artist_names"):
+                artist = ", ".join(str(a) for a in cur["artist_names"] if a)
+            if not album:
+                album = str(cur.get("album_name") or "")
+            if dur_ms <= 0:
+                dur_ms = int(cur.get("duration") or 0)
+
+        try:
+            res = await orch.catalog.fetch_track_lyrics(
+                uri=uri,
+                name=name,
+                artist=artist,
+                album=album,
+                duration_ms=dur_ms,
+            )
+            return web.json_response(res)
+        except Exception as e:
+            log.warning("Lyrics lookup failed for %s (%s): %s", uri, name, e)
+            return web.json_response(
+                {"uri": uri, "available": False, "synced": False, "instrumental": False, "lines": [], "error": str(e)}
+            )
+
     async def handle_direct_search(req: web.Request) -> web.Response:
-        kind = req.match_info["kind"]
+        kind = req.match_info["kind"].strip().lower()
         q = req.query.get("q", "").strip()
         limit = int(req.query.get("limit", "10") or 10)
         offset = int(req.query.get("offset", "0") or 0)
         try:
-            res = await orch.catalog.search_typed(kind, q, limit=limit, offset=offset)
+            if kind == "all":
+                res = await orch.catalog.search_all(q, limit=limit)
+            else:
+                res = await orch.catalog.search_typed(kind, q, limit=limit, offset=offset)
             return web.json_response(res)
         except Exception as e:
             log.warning("Direct search (%s, %r) failed: %s", kind, q, e)
-            return web.json_response({"error": str(e)}, status=502)
-
-    async def handle_liked_get(req: web.Request) -> web.Response:
-        raw_uris = req.query.get("uris", "")
-        uris = [u.strip() for u in raw_uris.split(",") if u.strip()]
-        try:
-            items = await orch.catalog.check_liked(uris)
-            return web.json_response({"items": items})
-        except Exception as e:
-            return web.json_response({"error": str(e)}, status=502)
-
-    async def handle_liked_post(req: web.Request) -> web.Response:
-        body = await req.json()
-        uris = list(body.get("uris") or [])
-        liked = bool(body.get("liked", True))
-        try:
-            await orch.catalog.set_liked(uris, liked)
-            return web.Response(status=204)
-        except Exception as e:
             return web.json_response({"error": str(e)}, status=502)
 
     async def handle_proxy_get(req: web.Request) -> web.Response:
@@ -3192,11 +3513,10 @@ def create_app(orch: Orchestrator) -> web.Application:
     app.router.add_post("/api/reauth", handle_reauth)
     app.router.add_post("/api/volume", handle_volume)
     app.router.add_get("/api/context_tracks", handle_context_tracks_ready)
+    app.router.add_get("/api/lyrics", handle_lyrics)
     app.router.add_get("/api/ls/player/queue", handle_player_queue)
     app.router.add_post("/api/ls/player/{cmd}", handle_player_cmd)
     app.router.add_get("/api/ls/search/{kind}", handle_direct_search)
-    app.router.add_get("/api/ls/library/liked", handle_liked_get)
-    app.router.add_post("/api/ls/library/liked", handle_liked_post)
     app.router.add_get("/api/ls/{subpath:.+}", handle_proxy_get)
     app.router.add_post("/api/ls/{subpath:.+}", handle_proxy_post)
 

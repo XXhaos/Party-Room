@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Callable
+import urllib.parse
 
 import aiohttp
 try:
@@ -277,9 +278,42 @@ class SpotifyCatalogClient:
         self._session_proxy: str | None = "__uninit__"
 
         self._track_lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._search_lru: OrderedDict[tuple[str, str, int, int], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._context_lru: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._lyrics_lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._lyrics_miss_ts: dict[str, float] = {}
+        self.lyrics_cache_file: Path = cache_file.parent / "lyrics_cache.json"
+        self._lyrics_dirty: bool = False
         self._lru_dirty: bool = False
         self._purged_sidecar_ids: set[str] = set()
         self._load_track_cache()
+        self._load_lyrics_cache()
+
+    def _load_lyrics_cache(self) -> None:
+        if not self.lyrics_cache_file.exists():
+            return
+        with contextlib.suppress(Exception):
+            raw = json.loads(self.lyrics_cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in list(raw.items())[-1000:]:
+                    if isinstance(v, dict) and v.get("available"):
+                        self._lyrics_lru[k] = v
+
+    def flush_lyrics_cache_sync(self) -> None:
+        if not self._lyrics_dirty:
+            return
+        self._lyrics_dirty = False
+        with contextlib.suppress(Exception):
+            self.lyrics_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            items = dict(list(self._lyrics_lru.items())[-1000:])
+            tmp = self.lyrics_cache_file.with_suffix(".json.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps(items, ensure_ascii=False).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.lyrics_cache_file)
 
     def _load_track_cache(self) -> None:
         if not self.cache_file.exists():
@@ -287,7 +321,7 @@ class SpotifyCatalogClient:
         with contextlib.suppress(Exception):
             raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                for k, v in list(raw.items())[-2500:]:
+                for k, v in list(raw.items())[-5000:]:
                     if isinstance(v, dict) and v.get("name"):
                         self._track_lru[k] = v
 
@@ -297,7 +331,7 @@ class SpotifyCatalogClient:
         self._lru_dirty = False
         with contextlib.suppress(Exception):
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            items = dict(list(self._track_lru.items())[-2500:])
+            items = dict(list(self._track_lru.items())[-5000:])
             tmp = self.cache_file.with_suffix(".json.tmp")
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -309,6 +343,7 @@ class SpotifyCatalogClient:
 
     async def close(self) -> None:
         self.flush_track_cache_sync()
+        self.flush_lyrics_cache_sync()
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -372,11 +407,12 @@ class SpotifyCatalogClient:
                     await self._session.close()
             timeout = aiohttp.ClientTimeout(total=14, sock_connect=6, sock_read=10)
             if use_socks and eff:
-                conn = ProxyConnector.from_url(eff, rdns=True, limit=24)
+                conn = ProxyConnector.from_url(eff, rdns=True, limit=48, keepalive_timeout=90)
                 self._session = aiohttp.ClientSession(connector=conn, timeout=timeout)
             else:
                 self._session = aiohttp.ClientSession(
-                    connector=aiohttp.TCPConnector(limit=24), timeout=timeout
+                    connector=aiohttp.TCPConnector(limit=48, keepalive_timeout=90, ttl_dns_cache=300),
+                    timeout=timeout,
                 )
             self._session_proxy = key
         http_proxy = eff if (eff and eff.startswith(("http://", "https://"))) else None
@@ -545,7 +581,59 @@ class SpotifyCatalogClient:
                 return resp.status, raw
         return 401, b""
 
-    # ============ PATHFINDER SEARCH ============
+    # ============ PATHFINDER SEARCH (WITH FAST IN-MEMORY LRU CACHE) ============
+    def _search_cache_get(self, key: tuple[str, str, int, int]) -> dict[str, Any] | None:
+        hit = self._search_lru.get(key)
+        if hit is None:
+            return None
+        ts, val = hit
+        if (time.monotonic() - ts) > 180.0:
+            self._search_lru.pop(key, None)
+            return None
+        self._search_lru.move_to_end(key)
+        return val
+
+    def _search_cache_put(self, key: tuple[str, str, int, int], val: dict[str, Any]) -> None:
+        self._search_lru[key] = (time.monotonic(), val)
+        self._search_lru.move_to_end(key)
+        while len(self._search_lru) > 250:
+            self._search_lru.popitem(last=False)
+
+    async def search_all(self, query: str, limit: int = 8) -> dict[str, Any]:
+        query = query.strip()
+        limit = max(1, min(20, int(limit)))
+        if not query:
+            empty = {"total": 0, "offset": 0, "limit": limit, "items": []}
+            return {"tracks": empty, "playlists": empty, "albums": empty, "artists": empty}
+
+        q_norm = query.lower()
+        all_key = ("all", q_norm, limit, 0)
+        cached_all = self._search_cache_get(all_key)
+        if cached_all is not None:
+            return cached_all
+
+        async def _safe(k: str) -> dict[str, Any]:
+            try:
+                return await self.search_typed(k, query, limit=limit, offset=0)
+            except Exception:
+                return {"total": 0, "offset": 0, "limit": limit, "items": []}
+
+        tr_res, pl_res, al_res, ar_res = await asyncio.gather(
+            _safe("tracks"),
+            _safe("playlists"),
+            _safe("albums"),
+            _safe("artists"),
+        )
+        combined = {
+            "tracks": tr_res,
+            "playlists": pl_res,
+            "albums": al_res,
+            "artists": ar_res,
+        }
+        if any(combined[k]["items"] for k in ("tracks", "playlists", "albums", "artists")):
+            self._search_cache_put(all_key, combined)
+        return combined
+
     async def search_typed(self, kind: str, query: str, limit: int = 10, offset: int = 0) -> dict[str, Any]:
         kind = kind.strip().lower()
         if kind not in SEARCH_OPS:
@@ -557,6 +645,10 @@ class SpotifyCatalogClient:
         op_name, sha256_hash = SEARCH_OPS[kind]
         limit = max(1, min(50, int(limit)))
         offset = max(0, int(offset))
+        cache_key = (kind, query.lower(), limit, offset)
+        cached_res = self._search_cache_get(cache_key)
+        if cached_res is not None:
+            return cached_res
         payload = {
             "variables": {
                 "searchTerm": query,
@@ -668,17 +760,72 @@ class SpotifyCatalogClient:
                     "image_url": _pick_best_image(img_sources, 300),
                 })
 
-        return {"total": total, "offset": offset, "limit": limit, "items": items_out}
+        res_obj = {"total": total, "offset": offset, "limit": limit, "items": items_out}
+        self._search_cache_put(cache_key, res_obj)
+        if self._lru_dirty:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().run_in_executor(None, self.flush_track_cache_sync)
+        return res_obj
 
     # ============ METADATA & CONTEXT TRACKS ============
+    @staticmethod
+    def _is_placeholder_name(name: str, uri: str = "") -> bool:
+        n = name.strip()
+        if not n or n in ("加载中...", "未知曲目"):
+            return True
+        if uri and n == uri.split(":")[-1]:
+            return True
+        return False
+
     def _cache_put_track(self, uri: str, meta: dict[str, Any]) -> None:
-        if not uri or not meta.get("name"):
+        name = str(meta.get("name") or "").strip()
+        if not uri or self._is_placeholder_name(name, uri):
             return
-        self._track_lru[uri] = meta
+        clean = {
+            "uri": uri,
+            "name": name,
+            "artist_names": [str(a) for a in (meta.get("artist_names") or []) if str(a).strip()],
+            "album_name": str(meta.get("album_name") or ""),
+            "album_cover_url": str(meta.get("album_cover_url") or ""),
+            "duration": int(meta.get("duration") or 0),
+        }
+        prev = self._track_lru.get(uri)
+        if isinstance(prev, dict):
+            if not clean["artist_names"] and prev.get("artist_names"):
+                clean["artist_names"] = list(prev["artist_names"])
+            if not clean["album_name"] and prev.get("album_name"):
+                clean["album_name"] = str(prev["album_name"])
+            if not clean["album_cover_url"] and prev.get("album_cover_url"):
+                clean["album_cover_url"] = str(prev["album_cover_url"])
+            if clean["duration"] <= 0 and int(prev.get("duration") or 0) > 0:
+                clean["duration"] = int(prev["duration"])
+            if prev == clean:
+                self._track_lru.move_to_end(uri)
+                return
+        self._track_lru[uri] = clean
         self._track_lru.move_to_end(uri)
-        while len(self._track_lru) > 2500:
+        while len(self._track_lru) > 5000:
             self._track_lru.popitem(last=False)
         self._lru_dirty = True
+
+    def get_cached_track_sync(self, uri: str) -> dict[str, Any] | None:
+        if not uri:
+            return None
+        cached = self._track_lru.get(uri)
+        if cached is not None:
+            self._track_lru.move_to_end(uri)
+            return dict(cached)
+        return None
+
+    def remember_track_sync(self, uri: str, meta: dict[str, Any]) -> None:
+        if not uri or not uri.startswith(("spotify:track:", "spotify:episode:")):
+            return
+        name = str(meta.get("name") or "").strip()
+        if self._is_placeholder_name(name, uri):
+            return
+        if not meta.get("artist_names") and not meta.get("album_cover_url"):
+            return
+        self._cache_put_track(uri, meta)
 
     async def fetch_single_track_meta(
         self,
@@ -743,7 +890,7 @@ class SpotifyCatalogClient:
         fallback_album_name: str = "",
         fallback_cover_url: str = "",
     ) -> list[dict[str, Any]]:
-        sem = asyncio.Semaphore(14)
+        sem = asyncio.Semaphore(24)
 
         async def _one(u: str) -> dict[str, Any] | None:
             if u in self._track_lru:
@@ -772,17 +919,29 @@ class SpotifyCatalogClient:
         if not uri:
             return {"ready": True, "length": 0, "cached": 0, "tracks": []}
 
+        ctx_hit = self._context_lru.get(uri)
+        if ctx_hit is not None:
+            ctx_ts, ctx_val = ctx_hit
+            if (time.monotonic() - ctx_ts) <= 300.0:
+                self._context_lru.move_to_end(uri)
+                return ctx_val
+            self._context_lru.pop(uri, None)
+
+        res = await self._fetch_context_tracks_uncached(uri)
+        if res.get("tracks"):
+            self._context_lru[uri] = (time.monotonic(), res)
+            self._context_lru.move_to_end(uri)
+            while len(self._context_lru) > 80:
+                self._context_lru.popitem(last=False)
+        return res
+
+    async def _fetch_context_tracks_uncached(self, uri: str) -> dict[str, Any]:
+
         # 1) Single track / episode
         if uri.startswith(("spotify:track:", "spotify:episode:")):
             tr = await self.fetch_single_track_meta(uri)
             lst = [{"uri": uri, "track": tr}] if tr else []
             return {"ready": True, "length": len(lst), "cached": len(lst), "tracks": lst}
-
-        # 2) Liked Songs Collection
-        if uri == "spotify:collection:tracks" or uri.endswith(":collection"):
-            uris = await self.fetch_liked_track_uris(limit=100)
-            tracks = await self.batch_resolve_tracks(uris[:80])
-            return {"ready": True, "length": len(tracks), "cached": len(tracks), "tracks": tracks}
 
         parts = uri.split(":")
         if len(parts) >= 3 and parts[0] == "spotify":
@@ -878,94 +1037,384 @@ class SpotifyCatalogClient:
 
         return {"ready": True, "length": 0, "cached": 0, "tracks": []}
 
-    # ============ COLLECTION V2 (LIKED SONGS) ============
-    async def fetch_liked_track_uris(self, limit: int = 100) -> list[str]:
-        creds = self.read_stored_credentials()
-        if creds is None:
-            return []
-        _, uid, _ = creds
-        scored: list[tuple[int, str]] = []
-        page_token = ""
-        for _ in range(12):
-            req_pb = _pb_str(1, uid) + _pb_str(2, "collection")
-            if page_token:
-                req_pb += _pb_str(3, page_token)
-            req_pb += _pb_int(4, 300)
-            st, raw = await self._spclient_req(
-                "POST",
-                f"{SPCLIENT_BASE}/collection/v2/paging",
-                headers={"Content-Type": COLLECTION_MIME, "Accept": COLLECTION_MIME},
-                data=req_pb,
-            )
-            if st != 200:
-                break
-            pm = _pb_parse(raw)
-            for item_raw in pm.get(1, []):
-                im = _pb_parse(item_raw)
-                u = im[1][0].decode("utf-8") if 1 in im else ""
-                ts = int(im.get(2, [0])[0])
-                rem = bool(im.get(3, [0])[0])
-                if not rem and u.startswith("spotify:track:"):
-                    scored.append((ts, u))
-            nxt = pm[2][0].decode("utf-8") if 2 in pm and pm[2][0] else ""
-            if not nxt:
-                break
-            page_token = nxt
-        scored.sort(key=lambda item: item[0], reverse=True)
-        return [u for _, u in scored[:limit]]
+    # ============ REAL-TIME SYNCED LYRICS ENGINE ============
+    @staticmethod
+    def _titles_compatible(a: str, b: str, *, same_len_cjk_fuzzy: bool = True) -> bool:
+        if not a or not b:
+            return False
+        if a == b or a in b or b in a:
+            return True
+        if same_len_cjk_fuzzy and len(a) == len(b) and len(a) >= 2:
+            same = sum(1 for ca, cb in zip(a, b) if ca == cb)
+            if same >= max(1, (len(a) + 1) // 2):
+                return True
+        return False
 
-    async def check_liked(self, uris: list[str]) -> list[dict[str, Any]]:
-        uris = [u.strip() for u in uris if u.strip()]
-        if not uris:
-            return []
-        creds = self.read_stored_credentials()
-        if creds is None:
-            return [{"uri": u, "liked": False} for u in uris]
-        _, uid, _ = creds
-        req_pb = _pb_str(1, uid) + _pb_str(2, "collection")
-        for u in uris:
-            req_pb += _pb_bytes(3, _pb_str(1, u))
-        st, raw = await self._spclient_req(
-            "POST",
-            f"{SPCLIENT_BASE}/collection/v2/contains",
-            headers={"Content-Type": COLLECTION_MIME, "Accept": COLLECTION_MIME},
-            data=req_pb,
-        )
-        if st != 200:
-            raise RuntimeError(f"collection contains HTTP {st}")
-        cm = _pb_parse(raw)
-        found_bools: list[bool] = []
-        for entry in cm.get(1, []):
-            if isinstance(entry, (bytes, bytearray)):
-                found_bools.extend(bool(v) for v in _pb_unpack_varints(bytes(entry)))
-            else:
-                found_bools.append(bool(entry))
-        while len(found_bools) < len(uris):
-            found_bools.append(False)
-        return [{"uri": u, "liked": found_bools[idx]} for idx, u in enumerate(uris)]
+    @staticmethod
+    def _norm_cmp(val: str) -> str:
+        s = re.sub(r"\(.*?\)|\[.*?\]|（.*?）|【.*?】|- .*?(remaster|live|edit|mix|version).*$", "", val.lower())
+        return re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
 
-    async def set_liked(self, uris: list[str], liked: bool) -> None:
-        uris = [u.strip() for u in uris if u.strip()]
-        if not uris:
+    @staticmethod
+    def parse_lrc_lines(lrc_text: str, tlyric_text: str = "") -> list[dict[str, Any]]:
+        ts_re = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+        sub_map: dict[int, str] = {}
+        if tlyric_text:
+            for raw_ln in tlyric_text.splitlines():
+                matches = list(ts_re.finditer(raw_ln))
+                if not matches:
+                    continue
+                txt = ts_re.sub("", raw_ln).strip()
+                if not txt or txt == "//":
+                    continue
+                for m in matches:
+                    mm, ss, frac = int(m.group(1)), int(m.group(2)), (m.group(3) or "0")
+                    ms_frac = int(frac.ljust(3, "0")[:3])
+                    sub_map[(mm * 60 + ss) * 1000 + ms_frac] = txt
+
+        parsed: list[dict[str, Any]] = []
+        for raw_ln in lrc_text.splitlines():
+            matches = list(ts_re.finditer(raw_ln))
+            if not matches:
+                continue
+            txt = ts_re.sub("", raw_ln).strip()
+            if not txt:
+                continue
+            for m in matches:
+                mm, ss, frac = int(m.group(1)), int(m.group(2)), (m.group(3) or "0")
+                ms_frac = int(frac.ljust(3, "0")[:3])
+                t_ms = (mm * 60 + ss) * 1000 + ms_frac
+                sub_txt = sub_map.get(t_ms, "")
+                if not sub_txt and sub_map:
+                    # Match translation within +-180ms
+                    for sk, sv in sub_map.items():
+                        if abs(sk - t_ms) <= 180:
+                            sub_txt = sv
+                            break
+                item: dict[str, Any] = {"ms": t_ms, "text": txt}
+                if sub_txt and sub_txt != txt:
+                    item["sub"] = sub_txt
+                parsed.append(item)
+
+        parsed.sort(key=lambda x: int(x["ms"]))
+        return parsed
+
+    def _put_lyrics_cache(self, key: str, obj: dict[str, Any]) -> None:
+        if not key or not obj.get("available"):
             return
-        creds = self.read_stored_credentials()
-        if creds is None:
-            raise RuntimeError("Spotify 曲库凭证尚未绑定")
-        _, uid, _ = creds
-        now_ts = int(time.time())
-        req_pb = _pb_str(1, uid) + _pb_str(2, "collection")
-        for u in uris:
-            item_pb = _pb_str(1, u)
-            if liked:
-                item_pb += _pb_int(2, now_ts)
-            else:
-                item_pb += _pb_int(3, 1)
-            req_pb += _pb_bytes(3, item_pb)
-        st, _ = await self._spclient_req(
-            "POST",
-            f"{SPCLIENT_BASE}/collection/v2/write",
-            headers={"Content-Type": COLLECTION_MIME, "Accept": COLLECTION_MIME},
-            data=req_pb,
-        )
-        if st != 200:
-            raise RuntimeError(f"collection write HTTP {st}")
+        self._lyrics_lru[key] = obj
+        self._lyrics_lru.move_to_end(key)
+        while len(self._lyrics_lru) > 1000:
+            self._lyrics_lru.popitem(last=False)
+        self._lyrics_dirty = True
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().run_in_executor(None, self.flush_lyrics_cache_sync)
+
+    async def fetch_track_lyrics(
+        self,
+        uri: str = "",
+        name: str = "",
+        artist: str = "",
+        album: str = "",
+        duration_ms: int = 0,
+    ) -> dict[str, Any]:
+        uri = uri.strip()
+        name = name.strip()
+        artist = artist.strip()
+        album = album.strip()
+
+        if uri and (not name or self._is_placeholder_name(name, uri) or not artist):
+            tr_meta = self.get_cached_track_sync(uri)
+            if tr_meta is None:
+                with contextlib.suppress(Exception):
+                    tr_meta = await self.fetch_single_track_meta(uri)
+            if isinstance(tr_meta, dict):
+                if not name or self._is_placeholder_name(name, uri):
+                    name = str(tr_meta.get("name") or "").strip()
+                if not artist and tr_meta.get("artist_names"):
+                    artist = ", ".join(str(a) for a in tr_meta["artist_names"] if a)
+                if not album:
+                    album = str(tr_meta.get("album_name") or "").strip()
+                if duration_ms <= 0:
+                    duration_ms = int(tr_meta.get("duration") or 0)
+
+        cache_key = uri or f"{name.lower()}|{artist.lower()}"
+        if not cache_key:
+            return {"uri": uri, "available": False, "synced": False, "instrumental": False, "lines": [], "source": ""}
+
+        cached = self._lyrics_lru.get(cache_key)
+        if cached is not None:
+            self._lyrics_lru.move_to_end(cache_key)
+            return cached
+
+        miss_ts = self._lyrics_miss_ts.get(cache_key, 0.0)
+        if miss_ts > 0 and (time.monotonic() - miss_ts) < 300.0:
+            return {"uri": uri, "available": False, "synced": False, "instrumental": False, "lines": [], "source": ""}
+
+        # Tier 1: Official Spotify spclient color-lyrics/v2
+        if uri.startswith("spotify:track:"):
+            b62 = uri.split(":")[-1]
+            with contextlib.suppress(Exception):
+                st, raw = await asyncio.wait_for(
+                    self._spclient_req(
+                        "GET",
+                        f"{SPCLIENT_BASE}/color-lyrics/v2/track/{b62}?format=json&vocalRemoval=false&market=from_token",
+                        headers={"Accept": "application/json", "App-Platform": "WebPlayer"},
+                    ),
+                    timeout=3.2,
+                )
+                if st == 200 and raw:
+                    doc = json.loads(raw.decode("utf-8"))
+                    lyr = doc.get("lyrics") or {}
+                    raw_lines = lyr.get("lines") or []
+                    sync_type = str(lyr.get("syncType") or "")
+                    lines_out = []
+                    for ln in raw_lines:
+                        if not isinstance(ln, dict):
+                            continue
+                        w = str(ln.get("words") or "").strip()
+                        if not w or w == "♪":
+                            continue
+                        lines_out.append({
+                            "ms": max(0, int(ln.get("startTimeMs") or 0)),
+                            "text": w,
+                        })
+                    if lines_out:
+                        res = {
+                            "uri": uri,
+                            "available": True,
+                            "synced": sync_type == "LINE_SYNCED",
+                            "instrumental": False,
+                            "lines": lines_out,
+                            "source": "Spotify",
+                        }
+                        self._put_lyrics_cache(cache_key, res)
+                        return res
+
+        if not name or self._is_placeholder_name(name, uri):
+            return {"uri": uri, "available": False, "synced": False, "instrumental": False, "lines": [], "source": ""}
+
+        primary_artist = re.split(r"[,、/&]", artist)[0].strip() if artist else ""
+        dur_sec = round(duration_ms / 1000) if duration_ms > 0 else 0
+        plain_fallback_lines: list[dict[str, Any]] = []
+
+        sess, hp = await self._get_session()
+
+        # Tier 2: LRCLIB exact match (/api/get)
+        if primary_artist:
+            params: dict[str, Any] = {"track_name": name, "artist_name": primary_artist}
+            if album:
+                params["album_name"] = album
+            if dur_sec > 0:
+                params["duration"] = dur_sec
+            lrclib_get_url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+            with contextlib.suppress(Exception):
+                async with sess.get(
+                    lrclib_get_url,
+                    proxy=hp,
+                    headers={"User-Agent": "PartyRoom/2.0", "Accept": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=4.5),
+                ) as resp:
+                    if resp.status == 200:
+                        d = await resp.json()
+                        if isinstance(d, dict):
+                            if d.get("instrumental"):
+                                res = {
+                                    "uri": uri,
+                                    "available": True,
+                                    "synced": False,
+                                    "instrumental": True,
+                                    "lines": [],
+                                    "source": "LRCLIB",
+                                }
+                                self._put_lyrics_cache(cache_key, res)
+                                return res
+                            synced_txt = str(d.get("syncedLyrics") or "").strip()
+                            if synced_txt:
+                                lns = self.parse_lrc_lines(synced_txt)
+                                if lns:
+                                    res = {
+                                        "uri": uri,
+                                        "available": True,
+                                        "synced": True,
+                                        "instrumental": False,
+                                        "lines": lns,
+                                        "source": "LRCLIB",
+                                    }
+                                    self._put_lyrics_cache(cache_key, res)
+                                    return res
+                            plain_txt = str(d.get("plainLyrics") or "").strip()
+                            if plain_txt:
+                                plain_fallback_lines = [
+                                    {"ms": 0, "text": ln.strip()}
+                                    for ln in plain_txt.splitlines()
+                                    if ln.strip()
+                                ]
+
+        # Tier 3: LRCLIB fuzzy search (/api/search) — handles localized artist aliases & title editions
+        clean_title = re.sub(r"\s*-\s*.*?(Remaster|Live|Version|Edit|Mix).*$", "", name, flags=re.IGNORECASE).strip() or name
+        search_queries = [f"{name} {primary_artist}".strip()]
+        stripped_title = re.sub(r"\s*[\(（\[].*?[\)）\]]", "", clean_title).strip()
+        if stripped_title and stripped_title != name:
+            search_queries.append(f"{stripped_title} {primary_artist}".strip())
+        if primary_artist and len(search_queries) < 3:
+            search_queries.append(name)
+
+        want_title_norm = self._norm_cmp(name)
+        want_artist_norm = self._norm_cmp(primary_artist)
+
+        for sq in search_queries[:2]:
+            if not sq:
+                continue
+            s_url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": sq})
+            with contextlib.suppress(Exception):
+                async with sess.get(
+                    s_url,
+                    proxy=hp,
+                    headers={"User-Agent": "PartyRoom/2.0", "Accept": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=4.5),
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    arr = await resp.json()
+                    if not isinstance(arr, list) or not arr:
+                        continue
+                    best_synced: list[dict[str, Any]] = []
+                    best_score = -999
+                    for cand in arr[:12]:
+                        if not isinstance(cand, dict):
+                            continue
+                        c_title = self._norm_cmp(str(cand.get("trackName") or cand.get("name") or ""))
+                        c_artist = self._norm_cmp(str(cand.get("artistName") or ""))
+                        if not c_title:
+                            continue
+                        c_dur = float(cand.get("duration") or 0)
+                        dur_tight = bool(dur_sec > 0 and c_dur > 0 and abs(c_dur - dur_sec) <= 3.0)
+                        title_ok = self._titles_compatible(c_title, want_title_norm, same_len_cjk_fuzzy=True)
+                        if not title_ok and not (dur_tight and cand is arr[0] and len(c_title) == len(want_title_norm)):
+                            continue
+                        score = 0
+                        if c_title == want_title_norm:
+                            score += 40
+                        else:
+                            score += 18
+                        if want_artist_norm and c_artist:
+                            if want_artist_norm in c_artist or c_artist in want_artist_norm:
+                                score += 35
+                        c_dur = float(cand.get("duration") or 0)
+                        if dur_sec > 0 and c_dur > 0:
+                            diff = abs(c_dur - dur_sec)
+                            if diff <= 3:
+                                score += 30
+                            elif diff <= 10:
+                                score += 15
+                            elif diff > 25:
+                                score -= 35
+                        s_lrc = str(cand.get("syncedLyrics") or "").strip()
+                        if s_lrc:
+                            lns = self.parse_lrc_lines(s_lrc)
+                            if lns and score > best_score:
+                                best_score = score
+                                best_synced = lns
+                        elif not plain_fallback_lines and score >= 35:
+                            p_txt = str(cand.get("plainLyrics") or "").strip()
+                            if p_txt:
+                                plain_fallback_lines = [
+                                    {"ms": 0, "text": ln.strip()}
+                                    for ln in p_txt.splitlines()
+                                    if ln.strip()
+                                ]
+                    if best_synced and best_score >= 25:
+                        res = {
+                            "uri": uri,
+                            "available": True,
+                            "synced": True,
+                            "instrumental": False,
+                            "lines": best_synced,
+                            "source": "LRCLIB",
+                        }
+                        self._put_lyrics_cache(cache_key, res)
+                        return res
+
+        # Tier 4: Direct Domestic NetEase Cloud Music LRC Fallback (strictly verified match)
+        with contextlib.suppress(Exception):
+            ne_body = urllib.parse.urlencode(
+                {"s": f"{clean_title} {primary_artist}".strip(), "type": 1, "limit": 6, "offset": 0}
+            ).encode("utf-8")
+            ne_headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "Referer": "https://music.163.com/",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0)) as direct_sess:
+                async with direct_sess.post(
+                    "https://music.163.com/api/search/get", data=ne_body, headers=ne_headers
+                ) as s_resp:
+                    if s_resp.status == 200:
+                        s_raw = await s_resp.text()
+                        s_doc = json.loads(s_raw) if s_raw else {}
+                        songs = ((s_doc.get("result") or {}).get("songs")) or []
+                        chosen_id = 0
+                        for sg_idx, sg in enumerate(songs):
+                            if not isinstance(sg, dict) or not sg.get("id"):
+                                continue
+                            sg_title = self._norm_cmp(str(sg.get("name") or ""))
+                            sg_dur_ms = int(sg.get("duration") or 0)
+                            dur_tight = bool(duration_ms > 0 and sg_dur_ms > 0 and abs(sg_dur_ms - duration_ms) <= 3000)
+                            title_compat = self._titles_compatible(sg_title, want_title_norm, same_len_cjk_fuzzy=True)
+                            if not sg_title or (not title_compat and not (sg_idx == 0 and dur_tight and len(sg_title) == len(want_title_norm))):
+                                continue
+                            sg_artists = [
+                                self._norm_cmp(str(a.get("name") or ""))
+                                for a in (sg.get("artists") or [])
+                                if isinstance(a, dict)
+                            ]
+                            artist_match = bool(
+                                want_artist_norm
+                                and any(
+                                    self._titles_compatible(a, want_artist_norm, same_len_cjk_fuzzy=True)
+                                    for a in sg_artists
+                                    if a
+                                )
+                            )
+                            if artist_match or dur_tight:
+                                chosen_id = int(sg["id"])
+                                break
+                        if chosen_id > 0:
+                            async with direct_sess.get(
+                                f"https://music.163.com/api/song/lyric?id={chosen_id}&lv=1&tv=1",
+                                headers={"User-Agent": ne_headers["User-Agent"], "Referer": "https://music.163.com/"},
+                            ) as l_resp:
+                                if l_resp.status == 200:
+                                    l_raw = await l_resp.text()
+                                    l_doc = json.loads(l_raw) if l_raw else {}
+                                    lrc_str = str(((l_doc.get("lrc") or {}).get("lyric")) or "").strip()
+                                    tlrc_str = str(((l_doc.get("tlyric") or {}).get("lyric")) or "").strip()
+                                    if lrc_str:
+                                        lns = self.parse_lrc_lines(lrc_str, tlrc_str)
+                                        if lns:
+                                            res = {
+                                                "uri": uri,
+                                                "available": True,
+                                                "synced": True,
+                                                "instrumental": False,
+                                                "lines": lns,
+                                                "source": "LRC",
+                                            }
+                                            self._put_lyrics_cache(cache_key, res)
+                                            return res
+
+        if plain_fallback_lines:
+            res = {
+                "uri": uri,
+                "available": True,
+                "synced": False,
+                "instrumental": False,
+                "lines": plain_fallback_lines,
+                "source": "LRCLIB",
+            }
+            self._put_lyrics_cache(cache_key, res)
+            return res
+
+        self._lyrics_miss_ts[cache_key] = time.monotonic()
+        return {"uri": uri, "available": False, "synced": False, "instrumental": False, "lines": [], "source": ""}
