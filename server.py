@@ -2597,93 +2597,117 @@ class Orchestrator:
             return web.json_response({"error": f"后台引擎暂未就绪: {e}"}, status=503)
 
 
-APPLE_TOUCH_ICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">'
+BRAND_LOGO_A_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
     '<defs>'
-    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#14261c"/>'
-    '<stop offset="100%" stop-color="#070809"/>'
+    '<linearGradient id="gEmA" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">'
+    '<stop stop-color="#25E86B"/>'
+    '<stop offset="1" stop-color="#13AE4B"/>'
     '</linearGradient>'
     '</defs>'
-    '<rect width="180" height="180" rx="40" fill="url(#bg)"/>'
-    '<circle cx="90" cy="90" r="62" fill="#1ed760"/>'
-    '<path d="M58 74c21-6.5 45-4.5 63 6.5M63 92c17-5.2 36-3.2 52 5.2M68 109c13-3.8 28-2.2 41 4.2" '
-    'stroke="#000000" stroke-width="10.5" stroke-linecap="round" fill="none"/>'
+    '<rect width="64" height="64" rx="15" fill="#111114"/>'
+    '<rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="rgba(255,255,255,0.09)" stroke-width="1.5"/>'
+    '<rect x="15" y="25" width="7.5" height="18" rx="3.75" fill="url(#gEmA)"/>'
+    '<rect x="28.25" y="15" width="7.5" height="34" rx="3.75" fill="url(#gEmA)"/>'
+    '<rect x="41.5" y="21" width="7.5" height="24" rx="3.75" fill="url(#gEmA)"/>'
     '</svg>'
 )
+APPLE_TOUCH_ICON_SVG = BRAND_LOGO_A_SVG
 
-_CACHED_TOUCH_ICON_PNG: bytes | None = None
+_CACHED_LOGO_PNGS: dict[tuple[int, bool], bytes] = {}
+_CACHED_FAVICON_ICO: bytes | None = None
 
 
-def build_apple_touch_icon_png(size: int = 180) -> bytes:
+def _sd_round_rect(px: float, py: float, cx: float, cy: float, hw: float, hh: float, r: float) -> float:
+    qx = abs(px - cx) - (hw - r)
+    qy = abs(py - cy) - (hh - r)
+    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
+    inside = min(max(qx, qy), 0.0)
+    return outside + inside - r
+
+
+def build_logo_a_png(size: int = 180, *, opaque_corners: bool = True) -> bytes:
     """
-    Zero-dependency (pure stdlib `zlib` + `struct`) 180x180 RGBA PNG generator
-    for iOS Safari Home Screen (`apple-touch-icon.png`), cached after first call.
-    Renders a dark gradient background with an anti-aliased #1ed760 soundwave disc.
+    Zero-dependency (pure stdlib `zlib` + `struct`) 4x4 supersampled RGBA PNG renderer
+    for Logo Style A (Pulse Equalizer: #111114 squircle + 3 golden-ratio emerald bars).
     """
-    global _CACHED_TOUCH_ICON_PNG
-    if _CACHED_TOUCH_ICON_PNG is not None and size == 180:
-        return _CACHED_TOUCH_ICON_PNG
+    key = (size, opaque_corners)
+    if key in _CACHED_LOGO_PNGS:
+        return _CACHED_LOGO_PNGS[key]
 
-    cx = cy = (size - 1) / 2.0
-    disc_r = size * 0.345
-
-    arcs = (
-        (-0.08, 0.34, 0.058, -2.02, -0.96),
-        (0.03, 0.28, 0.052, -2.00, -0.98),
-        (0.13, 0.22, 0.046, -1.98, -1.00),
+    bars = (
+        (18.75, 34.0, 3.75, 9.0, 3.75),
+        (32.00, 32.0, 3.75, 17.0, 3.75),
+        (45.25, 33.0, 3.75, 12.0, 3.75),
     )
+    scale = 64.0 / size
+    aa = 0.55 * scale
+    sub_offsets = (-0.375, -0.125, 0.125, 0.375)
 
     raw_rows = bytearray()
     for y in range(size):
-        raw_rows.append(0)  # PNG filter type 0 (None)
-        ny = (y - cy) / disc_r
-        bg_t = y / max(1, size - 1)
-        bg_r = int(20 * (1.0 - bg_t) + 7 * bg_t)
-        bg_g = int(36 * (1.0 - bg_t) + 8 * bg_t)
-        bg_b = int(26 * (1.0 - bg_t) + 10 * bg_t)
-
+        raw_rows.append(0)
         for x in range(size):
-            dx = x - cx
-            dy = y - cy
-            dist = math.hypot(dx, dy)
+            acc_r = acc_g = acc_b = acc_a = 0.0
+            for oy in sub_offsets:
+                gy = (y + 0.5 + oy) * scale
+                for ox in sub_offsets:
+                    gx = (x + 0.5 + ox) * scale
 
-            circle_cov = max(0.0, min(1.0, disc_r + 0.6 - dist))
-            if circle_cov <= 0.0:
-                raw_rows.extend((bg_r, bg_g, bg_b, 255))
-                continue
+                    d_bg = _sd_round_rect(gx, gy, 32.0, 32.0, 32.0, 32.0, 15.0)
+                    if not opaque_corners and d_bg > aa:
+                        continue
+                    bg_a = 1.0 if opaque_corners else max(0.0, min(1.0, 0.5 - d_bg / (2.0 * aa)))
 
-            nx = dx / disc_r
-            wave_cov = 0.0
-            for ay_off, ar, half_w, ang_min, ang_max in arcs:
-                ady = ny - (ay_off + ar * 0.85)
-                adx = nx + 0.02
-                adist = math.hypot(adx, ady)
-                ang = math.atan2(ady, adx)
-                if ang_min <= ang <= ang_max:
-                    d_arc = abs(adist - ar)
-                else:
-                    d1 = math.hypot(adx - ar * math.cos(ang_min), ady - ar * math.sin(ang_min))
-                    d2 = math.hypot(adx - ar * math.cos(ang_max), ady - ar * math.sin(ang_max))
-                    d_arc = min(d1, d2)
-                cov = max(0.0, min(1.0, (half_w + 0.014 - d_arc) / 0.024))
-                if cov > wave_cov:
-                    wave_cov = cov
+                    # Base #111114 + subtle inner border at 0.75px..1.5px inside squircle
+                    pr, pg, pb = 17.0, 17.0, 20.0
+                    if -1.6 <= d_bg <= 0.0:
+                        ring_w = 1.0 - abs(d_bg + 0.75) / 0.85
+                        if ring_w > 0.0:
+                            rw = 0.09 * ring_w
+                            pr = pr * (1.0 - rw) + 255.0 * rw
+                            pg = pg * (1.0 - rw) + 255.0 * rw
+                            pb = pb * (1.0 - rw) + 255.0 * rw
 
-            fg_r = int(30 * (1.0 - wave_cov))
-            fg_g = int(215 * (1.0 - wave_cov))
-            fg_b = int(96 * (1.0 - wave_cov))
+                    # 3 rounded equalizer bars
+                    d_bar = min(
+                        _sd_round_rect(gx, gy, bcx, bcy, bhw, bhh, br)
+                        for bcx, bcy, bhw, bhh, br in bars
+                    )
+                    if d_bar < aa:
+                        bar_cov = max(0.0, min(1.0, 0.5 - d_bar / (2.0 * aa)))
+                        t = max(0.0, min(1.0, ((gx - 12.0) * 40.0 + (gy - 8.0) * 48.0) / 3904.0))
+                        er = 37.0 + (19.0 - 37.0) * t
+                        eg = 232.0 + (174.0 - 232.0) * t
+                        eb = 107.0 + (75.0 - 107.0) * t
+                        pr = pr * (1.0 - bar_cov) + er * bar_cov
+                        pg = pg * (1.0 - bar_cov) + eg * bar_cov
+                        pb = pb * (1.0 - bar_cov) + eb * bar_cov
 
-            r = int(bg_r * (1.0 - circle_cov) + fg_r * circle_cov)
-            g = int(bg_g * (1.0 - circle_cov) + fg_g * circle_cov)
-            b = int(bg_b * (1.0 - circle_cov) + fg_b * circle_cov)
-            raw_rows.extend((r, g, b, 255))
+                    acc_r += pr * bg_a
+                    acc_g += pg * bg_a
+                    acc_b += pb * bg_a
+                    acc_a += bg_a
+
+            if acc_a <= 1e-6:
+                raw_rows.extend((0, 0, 0, 0))
+            else:
+                out_a = int(round((acc_a / 16.0) * 255.0))
+                out_r = int(round(acc_r / acc_a))
+                out_g = int(round(acc_g / acc_a))
+                out_b = int(round(acc_b / acc_a))
+                raw_rows.extend((
+                    max(0, min(255, out_r)),
+                    max(0, min(255, out_g)),
+                    max(0, min(255, out_b)),
+                    max(0, min(255, out_a)),
+                ))
 
     def _png_chunk(tag: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
         return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
 
-    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)  # 8-bit RGBA
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
     idat = zlib.compress(bytes(raw_rows), level=6)
     png_bytes = (
         b"\x89PNG\r\n\x1a\n"
@@ -2691,15 +2715,29 @@ def build_apple_touch_icon_png(size: int = 180) -> bytes:
         + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
     )
-    if size == 180:
-        _CACHED_TOUCH_ICON_PNG = png_bytes
+    _CACHED_LOGO_PNGS[key] = png_bytes
     return png_bytes
+
+
+def build_apple_touch_icon_png(size: int = 180) -> bytes:
+    return build_logo_a_png(size, opaque_corners=True)
+
+
+def build_favicon_ico() -> bytes:
+    global _CACHED_FAVICON_ICO
+    if _CACHED_FAVICON_ICO is not None:
+        return _CACHED_FAVICON_ICO
+    png32 = build_logo_a_png(32, opaque_corners=False)
+    ico_header = struct.pack("<HHH", 0, 1, 1)
+    ico_entry = struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(png32), 6 + 16)
+    _CACHED_FAVICON_ICO = ico_header + ico_entry + png32
+    return _CACHED_FAVICON_ICO
 
 
 def create_app(orch: Orchestrator) -> web.Application:
     @web.middleware
     async def cors_pna_middleware(req: web.Request, handler: Any) -> web.StreamResponse:
-        cors_paths = ("/api/ping", "/apple-touch-icon.png", "/apple-touch-icon.svg", "/favicon.ico")
+        cors_paths = ("/api/ping", "/apple-touch-icon.png", "/apple-touch-icon.svg", "/favicon.ico", "/favicon.svg", "/favicon-32x32.png")
         if req.method == "OPTIONS" and (req.path in cors_paths or "Origin" in req.headers):
             return web.Response(
                 status=204,
@@ -2804,13 +2842,27 @@ def create_app(orch: Orchestrator) -> web.Application:
             return web.json_response({"ok": False, "error": str(e)}, status=400)
 
     async def handle_favicon(_req: web.Request) -> web.Response:
-        svg = (
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-            '<circle cx="32" cy="32" r="30" fill="#1ed760"/>'
-            '<path d="M18 25c10-3 21-2 29 3M20 34c8-2.5 17-1.5 24 2.5M22 42c6-1.8 13-1 19 2" '
-            'stroke="#000" stroke-width="4.5" stroke-linecap="round" fill="none"/></svg>'
+        ico = await asyncio.to_thread(build_favicon_ico)
+        return web.Response(
+            body=ico,
+            content_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
-        return web.Response(text=svg, content_type="image/svg+xml")
+
+    async def handle_favicon_svg(_req: web.Request) -> web.Response:
+        return web.Response(
+            text=BRAND_LOGO_A_SVG,
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    async def handle_favicon_32_png(_req: web.Request) -> web.Response:
+        png = await asyncio.to_thread(build_logo_a_png, 32, opaque_corners=False)
+        return web.Response(
+            body=png,
+            content_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     async def handle_apple_touch_icon_svg(_req: web.Request) -> web.Response:
         return web.Response(
@@ -2843,13 +2895,13 @@ def create_app(orch: Orchestrator) -> web.Application:
             "categories": ["music", "entertainment"],
             "icons": [
                 {
-                    "src": "/apple-touch-icon.svg",
+                    "src": "/favicon.svg?v=a1",
                     "sizes": "any",
                     "type": "image/svg+xml",
                     "purpose": "any",
                 },
                 {
-                    "src": "/apple-touch-icon.png",
+                    "src": "/apple-touch-icon.png?v=a1",
                     "sizes": "180x180",
                     "type": "image/png",
                     "purpose": "any maskable",
@@ -3112,6 +3164,8 @@ def create_app(orch: Orchestrator) -> web.Application:
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/favicon.ico", handle_favicon)
+    app.router.add_get("/favicon.svg", handle_favicon_svg)
+    app.router.add_get("/favicon-32x32.png", handle_favicon_32_png)
     app.router.add_get("/manifest.webmanifest", handle_manifest)
     app.router.add_get("/apple-touch-icon.svg", handle_apple_touch_icon_svg)
     app.router.add_get("/apple-touch-icon.png", handle_apple_touch_icon_png)
