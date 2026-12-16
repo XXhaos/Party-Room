@@ -1194,7 +1194,7 @@
       display: flex; flex-direction: column; align-items: center; gap: 6px;
     }
     .pf-transport {
-      display: flex; align-items: center; gap: 14px;
+      display: flex; align-items: center; gap: 18px;
     }
     .ctrl-btn {
       background: none; border: none; color: var(--subtext);
@@ -1210,42 +1210,154 @@
       width: 4px; height: 4px; border-radius: 50%; background: var(--green);
     }
     .white-play-btn {
-      width: 35px; height: 35px; border-radius: 50%;
+      width: 32px; height: 32px; border-radius: 50%;
       background: #ffffff; color: #000000;
       border: none; cursor: pointer;
       display: inline-flex; align-items: center; justify-content: center;
-      transition: transform 0.12s;
+      transition: transform 0.12s ease, background 0.12s ease;
     }
-    .white-play-btn:hover { transform: scale(1.07); }
+    .white-play-btn:hover { transform: scale(1.06); background: #f2f2f2; }
     .white-play-btn:active { transform: scale(0.96); }
 
     .pf-progress {
-      width: 100%; max-width: 560px;
+      width: 100%; max-width: 608px;
       display: flex; align-items: center; gap: 8px;
-      font-size: 11px; color: var(--subtext);
+      font-size: 11px; color: #a7a7a7;
       font-variant-numeric: tabular-nums;
     }
+    #pos-cur { min-width: 34px; text-align: right; user-select: none; }
+    #pos-dur { min-width: 34px; text-align: left; user-select: none; }
+
+    /* Official Spotify Encore White-Filled Range Bar (turns green + reveals white dot on hover/drag) */
+    .sp-range-wrap {
+      height: 16px;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      position: relative;
+    }
+    #seek-wrap { flex: 1; min-width: 0; }
+    #vol-wrap { width: 96px; flex-shrink: 0; }
+
     input[type="range"].sp-range {
-      -webkit-appearance: none; appearance: none;
-      height: 4px; border-radius: 999px;
-      background: rgba(255,255,255,0.24);
-      outline: none; cursor: pointer;
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: linear-gradient(
+        90deg,
+        #ffffff 0%,
+        #ffffff var(--range-pct, 0%),
+        rgba(255, 255, 255, 0.30) var(--range-pct, 0%),
+        rgba(255, 255, 255, 0.30) 100%
+      );
+      outline: none;
+      cursor: pointer;
+      margin: 0;
+    }
+    .sp-range-wrap:hover input[type="range"].sp-range,
+    .sp-range-wrap.is-dragging input[type="range"].sp-range,
+    input[type="range"].sp-range:focus-visible {
+      background: linear-gradient(
+        90deg,
+        #1db954 0%,
+        #1db954 var(--range-pct, 0%),
+        rgba(255, 255, 255, 0.30) var(--range-pct, 0%),
+        rgba(255, 255, 255, 0.30) 100%
+      );
     }
     input[type="range"].sp-range::-webkit-slider-thumb {
       -webkit-appearance: none;
-      width: 12px; height: 12px; border-radius: 50%;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
       background: #ffffff;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      transform: scale(0.4);
+      transition: opacity 0.12s ease, transform 0.12s ease;
     }
-    #seek-slider { flex: 1; }
+    .sp-range-wrap:hover input[type="range"].sp-range::-webkit-slider-thumb,
+    .sp-range-wrap.is-dragging input[type="range"].sp-range::-webkit-slider-thumb,
+    input[type="range"].sp-range:focus-visible::-webkit-slider-thumb {
+      opacity: 1;
+      transform: scale(1);
+    }
+    input[type="range"].sp-range::-moz-range-thumb {
+      width: 12px;
+      height: 12px;
+      border: none;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      transform: scale(0.4);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+    .sp-range-wrap:hover input[type="range"].sp-range::-moz-range-thumb,
+    .sp-range-wrap.is-dragging input[type="range"].sp-range::-moz-range-thumb,
+    input[type="range"].sp-range:focus-visible::-moz-range-thumb {
+      opacity: 1;
+      transform: scale(1);
+    }
 
     .pf-right {
-      display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
     }
-    #vol-slider { width: 100px; }
+    .pf-vol-ico {
+      color: var(--subtext);
+      width: 28px; height: 28px;
+      display: inline-flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
     .vol-pct {
-      font-size: 11px; color: var(--subtext); width: 32px; text-align: right;
+      font-size: 11px; color: #a7a7a7; width: 30px; text-align: right;
       font-variant-numeric: tabular-nums;
+    }
+
+    /* Official Spotify Right-Sidebar Live Lyrics Preview Card */
+    .side-lyrics-card {
+      background: linear-gradient(155deg, rgba(var(--np-glow-rgb), 0.36) 0%, rgba(var(--np-mini-rgb), 0.72) 100%);
+      background-color: #241b1b;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+      padding: 13px 14px;
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.18s ease, filter 0.18s ease;
+    }
+    .side-lyrics-card:hover {
+      transform: translateY(-1px);
+      border-color: rgba(255, 255, 255, 0.18);
+      filter: brightness(1.06);
+    }
+    .side-lyrics-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; font-weight: 800; color: #ffffff; margin-bottom: 8px;
+    }
+    .side-lyrics-pill {
+      font-size: 10.5px; font-weight: 700; color: rgba(255, 255, 255, 0.86);
+      background: rgba(0, 0, 0, 0.32); padding: 2px 8px; border-radius: 999px;
+    }
+    .side-lyr-cur {
+      font-size: 15.5px; font-weight: 800; color: #ffffff; line-height: 1.35;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .side-lyr-next {
+      font-size: 14px; font-weight: 700; color: rgba(255, 255, 255, 0.52);
+      line-height: 1.35; margin-top: 5px;
+      display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .right-pane.mob-active .side-lyrics-card { display: none !important; }
+
+    /* Zero-Lag GPU Canvas Overlay for Party Click Fireworks */
+    #party-fx-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 9999;
     }
 
     /* Skeleton & Empty States */
@@ -1730,12 +1842,12 @@
       }
       .mob-mini-btn:active { transform: scale(0.88); background: rgba(255, 255, 255, 0.10); }
       .mob-mini-progress {
-        position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px;
-        background: rgba(255, 255, 255, 0.16); border-radius: 2px;
+        position: absolute; left: 10px; right: 10px; bottom: 0; height: 2.5px;
+        background: rgba(255, 255, 255, 0.24); border-radius: 999px;
         overflow: hidden; pointer-events: none;
       }
       .mob-mini-progress-bar {
-        width: 100%; height: 100%; background: #ffffff;
+        width: 100%; height: 100%; background: #ffffff; border-radius: 999px;
         transform-origin: left center; transform: scaleX(0); will-change: transform;
       }
 
@@ -1882,37 +1994,37 @@
       }
       input[type="range"].mob-np-seek {
         -webkit-appearance: none; appearance: none;
-        width: 100%; height: 6px; border-radius: 999px;
+        width: 100%; height: 4px; border-radius: 999px;
         background: linear-gradient(
           90deg,
           #ffffff 0%,
           #ffffff var(--mob-seek-pct, 0%),
-          rgba(255, 255, 255, 0.22) var(--mob-seek-pct, 0%),
-          rgba(255, 255, 255, 0.22) 100%
+          rgba(255, 255, 255, 0.28) var(--mob-seek-pct, 0%),
+          rgba(255, 255, 255, 0.28) 100%
         );
         outline: none; cursor: pointer; transition: height 0.12s ease;
       }
       .mob-np-seek-hit.scrubbing input[type="range"].mob-np-seek {
-        height: 8px;
+        height: 6px;
         background: linear-gradient(
           90deg,
           #1ed760 0%,
           #1ed760 var(--mob-seek-pct, 0%),
-          rgba(255, 255, 255, 0.24) var(--mob-seek-pct, 0%),
-          rgba(255, 255, 255, 0.24) 100%
+          rgba(255, 255, 255, 0.30) var(--mob-seek-pct, 0%),
+          rgba(255, 255, 255, 0.30) 100%
         );
       }
       input[type="range"].mob-np-seek::-webkit-slider-thumb {
-        -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%;
-        background: #ffffff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
-        transition: transform 0.12s ease;
+        -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%;
+        background: #ffffff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.50);
+        transition: transform 0.12s ease, background 0.12s ease;
       }
       .mob-np-seek-hit.scrubbing input[type="range"].mob-np-seek::-webkit-slider-thumb {
-        transform: scale(1.28); background: #1ed760;
+        transform: scale(1.35); background: #ffffff;
       }
       .mob-np-time-row {
-        display: flex; justify-content: space-between; margin-top: -6px;
-        font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.65);
+        display: flex; justify-content: space-between; margin-top: -5px;
+        font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.68);
         font-variant-numeric: tabular-nums;
       }
       .mob-np-transport {
@@ -1977,13 +2089,16 @@
         position: relative; cursor: ew-resize;
       }
       .mob-vol-rail {
-        width: 100%; height: 6px; border-radius: 999px;
-        background: rgba(255, 255, 255, 0.20); overflow: hidden; position: relative;
+        width: 100%; height: 4.5px; border-radius: 999px;
+        background: rgba(255, 255, 255, 0.26); overflow: hidden; position: relative;
       }
       .mob-vol-fill {
         height: 100%; width: var(--mob-vol-pct, 0%);
-        background: linear-gradient(90deg, #e5e7eb, #1ed760);
-        border-radius: 999px; transition: width 0.06s linear;
+        background: #ffffff;
+        border-radius: 999px; transition: width 0.06s linear, background 0.12s ease;
+      }
+      .mob-vol-track-touch:active .mob-vol-fill {
+        background: #1ed760;
       }
       .mob-vol-badge {
         font-size: 12px; font-weight: 700; color: #ffffff;
@@ -2377,6 +2492,16 @@
             </div>
           </div>
 
+          <!-- Official Spotify Right-Sidebar Live Lyrics Preview Card -->
+          <div id="side-lyrics-preview" class="side-lyrics-card" style="display:none;" onclick="toggleNowPlayingStage('split')" title="点击展开完整沉浸歌词">
+            <div class="side-lyrics-hdr">
+              <span>歌词预览</span>
+              <span class="side-lyrics-pill">展开歌词 ↗</span>
+            </div>
+            <div id="side-lyr-cur" class="side-lyr-cur"></div>
+            <div id="side-lyr-next" class="side-lyr-next"></div>
+          </div>
+
           <div>
             <div class="queue-box-header" style="margin-bottom:10px;">
               <span id="queue-title-lbl">接下来播放（共享队列）</span>
@@ -2411,7 +2536,7 @@
         <div class="pf-meta">
           <div id="pf-title" class="pf-title">未在播放</div>
           <div id="pf-artist" class="pf-artist">点选任意歌曲在 JBL 音响播放</div>
-          <div id="pf-quality" class="pf-quality-line" style="display:none;">无损</div>
+          <div id="pf-quality" class="pf-quality-line" style="display:none !important;">无损</div>
         </div>
       </div>
 
@@ -2447,8 +2572,10 @@
 
         <div class="pf-progress">
           <span id="pos-cur">0:00</span>
-          <input id="seek-slider" class="sp-range" type="range" min="0" max="1000" value="0"
-                 oninput="onSeekDrag(this.value)" onchange="onSeekCommit(this.value)" />
+          <div id="seek-wrap" class="sp-range-wrap">
+            <input id="seek-slider" class="sp-range" type="range" min="0" max="1000" value="0"
+                   oninput="onSeekDrag(this.value)" onchange="onSeekCommit(this.value)" />
+          </div>
           <span id="pos-dur">0:00</span>
         </div>
       </div>
@@ -2464,9 +2591,16 @@
             <path d="M15 15H1v-1.5h14V15zm0-4.5H1V9h14v1.5zm-14-7A2.5 2.5 0 0 1 3.5 1h9a2.5 2.5 0 0 1 0 5h-9A2.5 2.5 0 0 1 1 3.5zm2.5-1a1 1 0 0 0 0 2h9a1 1 0 1 0 0-2h-9z"/>
           </svg>
         </button>
-        <span style="color:var(--subtext); font-size:14px;">🔊</span>
-        <input id="vol-slider" class="sp-range" type="range" min="0" max="100" value="0"
-               oninput="onVolInput(this.value)" onchange="onVolCommit(this.value)" />
+        <span class="pf-vol-ico" aria-hidden="true">
+          <svg id="desk-vol-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M13.86 5.47a.75.75 0 0 0-1.061 0l-1.47 1.47-1.47-1.47A.75.75 0 0 0 8.8 6.53L10.269 8l-1.47 1.47a.75.75 0 1 0 1.06 1.06l1.47-1.47 1.47 1.47a.75.75 0 0 0 1.06-1.06L12.39 8l1.47-1.47a.75.75 0 0 0 0-1.06z"/>
+            <path d="M10.116 1.5A.75.75 0 0 0 8.991.85l-6.925 4a3.642 3.642 0 0 0-1.33 4.967 3.639 3.639 0 0 0 1.33 1.332l6.925 4a.75.75 0 0 0 1.125-.649v-1.906a4.73 4.73 0 0 1-1.5-.694v1.3L2.817 9.852a2.141 2.141 0 0 1-.781-2.92c.187-.324.456-.594.78-.782l5.8-3.35v1.3c.45-.313.956-.55 1.5-.694V1.5z"/>
+          </svg>
+        </span>
+        <div id="vol-wrap" class="sp-range-wrap">
+          <input id="vol-slider" class="sp-range" type="range" min="0" max="100" value="0"
+                 oninput="onVolInput(this.value)" onchange="onVolCommit(this.value)" />
+        </div>
         <span id="vol-label" class="vol-pct">0%</span>
       </div>
     </footer>
@@ -2939,8 +3073,7 @@
         setPlayIcon(false);
       } else if (t === 'volume' && !state.volDragging && d.max) {
         const v = Math.round((d.value * 100) / d.max);
-        document.getElementById('vol-slider').value = v;
-        document.getElementById('vol-label').textContent = v + '%';
+        setVolumeSliderVisual(v);
         if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
       } else if (t === 'queue') {
         loadQueue();
@@ -3057,12 +3190,38 @@
       }
     }
 
+    function syncRangeFillPct(el, pct) {
+      if (!el) return;
+      const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      el.style.setProperty('--range-pct', `${clamped.toFixed(2)}%`);
+    }
+
+    function setVolumeSliderVisual(volNum) {
+      const v = Math.max(0, Math.min(100, Math.round(Number(volNum) || 0)));
+      const sl = document.getElementById('vol-slider');
+      const lbl = document.getElementById('vol-label');
+      const svg = document.getElementById('desk-vol-svg');
+      if (sl) {
+        sl.value = v;
+        syncRangeFillPct(sl, v);
+      }
+      if (lbl) lbl.textContent = v + '%';
+      if (svg) {
+        if (v === 0) {
+          svg.innerHTML = '<path d="M13.86 5.47a.75.75 0 0 0-1.061 0l-1.47 1.47-1.47-1.47A.75.75 0 0 0 8.8 6.53L10.269 8l-1.47 1.47a.75.75 0 1 0 1.06 1.06l1.47-1.47 1.47 1.47a.75.75 0 0 0 1.06-1.06L12.39 8l1.47-1.47a.75.75 0 0 0 0-1.06z"/><path d="M10.116 1.5A.75.75 0 0 0 8.991.85l-6.925 4a3.642 3.642 0 0 0-1.33 4.967 3.639 3.639 0 0 0 1.33 1.332l6.925 4a.75.75 0 0 0 1.125-.649v-1.906a4.73 4.73 0 0 1-1.5-.694v1.3L2.817 9.852a2.141 2.141 0 0 1-.781-2.92c.187-.324.456-.594.78-.782l5.8-3.35v1.3c.45-.313.956-.55 1.5-.694V1.5z"/>';
+        } else if (v < 45) {
+          svg.innerHTML = '<path d="M9.741.85a.75.75 0 0 1 .375.65v13a.75.75 0 0 1-1.125.65l-6.925-4a3.642 3.642 0 0 1-1.33-4.967 3.639 3.639 0 0 1 1.33-1.332l6.925-4a.75.75 0 0 1 .75 0zm-6.924 5.3a2.139 2.139 0 0 0 0 3.7l5.8 3.35V2.8l-5.8 3.35zm8.683 4.29V5.56a2.75 2.75 0 0 1 0 4.88z"/>';
+        } else {
+          svg.innerHTML = '<path d="M9.741.85a.75.75 0 0 1 .375.65v13a.75.75 0 0 1-1.125.65l-6.925-4a3.642 3.642 0 0 1-1.33-4.967 3.639 3.639 0 0 1 1.33-1.332l6.925-4a.75.75 0 0 1 .75 0zm-6.924 5.3a2.139 2.139 0 0 0 0 3.7l5.8 3.35V2.8l-5.8 3.35zm8.683 6.087a4.502 4.502 0 0 0 0-8.474v1.65a2.999 2.999 0 0 1 0 5.175v1.649z"/>';
+        }
+      }
+    }
+
     function renderNowPlaying() {
       const st = state.status;
       const tr = st && st.track;
       if (!state.volDragging && typeof (state.bridge?.volume) === 'number') {
-        document.getElementById('vol-slider').value = state.bridge.volume;
-        document.getElementById('vol-label').textContent = state.bridge.volume + '%';
+        setVolumeSliderVisual(state.bridge.volume);
       }
       if (!st || !tr) {
         state.isPlaying = false;
@@ -3077,7 +3236,9 @@
         document.getElementById('pf-quality').style.display = 'none';
         document.getElementById('pos-cur').textContent = '0:00';
         document.getElementById('pos-dur').textContent = '0:00';
-        document.getElementById('seek-slider').value = 0;
+        const seekSl = document.getElementById('seek-slider');
+        seekSl.value = 0;
+        syncRangeFillPct(seekSl, 0);
         document.getElementById('side-np-title').textContent = '尚未播放曲目';
         document.getElementById('side-np-artist').textContent = '从左侧或首页点击任意音乐立即开播';
         document.getElementById('side-np-cover').src = FALLBACK_COVER;
@@ -3095,6 +3256,14 @@
       state.posBaseTs = performance.now();
       state.durationMs = tr.duration || 0;
       setPlayIcon(state.isPlaying);
+      if (!state.seeking) {
+        const initRatio = state.durationMs > 0 ? Math.max(0, Math.min(1, state.posBaseMs / state.durationMs)) : 0;
+        const seekSl = document.getElementById('seek-slider');
+        seekSl.value = Math.round(initRatio * 1000);
+        syncRangeFillPct(seekSl, initRatio * 100);
+        document.getElementById('pos-cur').textContent = fmtMs(state.posBaseMs);
+        document.getElementById('pos-dur').textContent = fmtMs(state.durationMs);
+      }
 
       const title = tr.name || '未知曲目';
       const artists = (tr.artist_names || []).join('、') || '未知艺人';
@@ -3163,7 +3332,9 @@
       document.getElementById('pos-cur').textContent = fmtMs(cur);
       document.getElementById('pos-dur').textContent = fmtMs(state.durationMs);
       const slider = document.getElementById('seek-slider');
-      slider.value = state.durationMs > 0 ? Math.min(1000, Math.round((cur / state.durationMs) * 1000)) : 0;
+      const ratio = state.durationMs > 0 ? Math.max(0, Math.min(1, cur / state.durationMs)) : 0;
+      slider.value = Math.round(ratio * 1000);
+      syncRangeFillPct(slider, ratio * 100);
       syncActiveLyricsHighlight(cur);
     }, 150);
 
@@ -3201,8 +3372,10 @@
       const html = `<div class="lyrics-placeholder">${esc(msg)}</div>`;
       const dBox = document.getElementById('desk-lyrics-scroll');
       const mBox = document.getElementById('mob-np-lyrics-box');
+      const sidePrev = document.getElementById('side-lyrics-preview');
       if (dBox) dBox.innerHTML = html;
       if (mBox) mBox.innerHTML = html;
+      if (sidePrev) sidePrev.style.display = 'none';
     }
 
     function renderLyricsContainers(payload) {
@@ -3216,6 +3389,8 @@
         const html = '<div class="lyrics-placeholder">暂未匹配到该曲目的歌词</div>';
         if (dBox) dBox.innerHTML = html;
         if (mBox) mBox.innerHTML = html;
+        const sp = document.getElementById('side-lyrics-preview');
+        if (sp) sp.style.display = 'none';
         return;
       }
       if (payload.instrumental) {
@@ -3224,6 +3399,8 @@
         const html = '<div class="lyrics-placeholder">🎵 纯音乐，请静心欣赏</div>';
         if (dBox) dBox.innerHTML = html;
         if (mBox) mBox.innerHTML = html;
+        const sp = document.getElementById('side-lyrics-preview');
+        if (sp) sp.style.display = 'none';
         return;
       }
       const lines = Array.isArray(payload.lines) ? payload.lines : [];
@@ -3309,7 +3486,6 @@
       if (!lyricsState.synced || !lyricsState.lines.length) return;
       const deskOpen = state.stageView === 'nowplaying' && lyricsState.npMode !== 'cover';
       const mobOpen = lyricsState.mobOpen;
-      if (!deskOpen && !mobOpen && !forceScroll) return;
 
       const leadMs = curMs + 160;
       let idx = -1;
@@ -3320,6 +3496,23 @@
       }
       if (idx === lyricsState.activeIndex && !forceScroll) return;
       lyricsState.activeIndex = idx;
+
+      // Update right-sidebar live Lyrics Preview Card (Official Spotify Web style)
+      const sideCard = document.getElementById('side-lyrics-preview');
+      if (sideCard) {
+        const showIdx = idx >= 0 ? idx : 0;
+        const curLn = lines[showIdx];
+        const nxtLn = lines[showIdx + 1];
+        if (curLn) {
+          sideCard.style.display = 'block';
+          document.getElementById('side-lyr-cur').textContent = curLn.text || '♪';
+          document.getElementById('side-lyr-next').textContent = nxtLn ? nxtLn.text : '';
+        } else {
+          sideCard.style.display = 'none';
+        }
+      }
+
+      if (!deskOpen && !mobOpen && !forceScroll) return;
 
       const canAutoScroll = forceScroll || (performance.now() >= lyricsState.userScrollHoldUntil);
 
@@ -4080,6 +4273,7 @@
         btn.classList.add('is-added');
         btn.textContent = '✓ 已加';
         navigator.vibrate?.(10);
+        if (window.PartyFireworks) window.PartyFireworks.celebrateElement(btn);
       }
       try {
         const track = trackMetaCache.get(uri) || null;
@@ -4162,12 +4356,18 @@
 
     function onSeekDrag(val) {
       state.seeking = true;
-      const ms = Math.round((Number(val) / 1000) * (state.durationMs || 0));
+      document.getElementById('seek-wrap')?.classList.add('is-dragging');
+      const num = Math.max(0, Math.min(1000, Number(val) || 0));
+      syncRangeFillPct(document.getElementById('seek-slider'), num / 10);
+      const ms = Math.round((num / 1000) * (state.durationMs || 0));
       document.getElementById('pos-cur').textContent = fmtMs(ms);
     }
 
     async function onSeekCommit(val) {
-      const ms = Math.round((Number(val) / 1000) * (state.durationMs || 0));
+      const num = Math.max(0, Math.min(1000, Number(val) || 0));
+      syncRangeFillPct(document.getElementById('seek-slider'), num / 10);
+      document.getElementById('seek-wrap')?.classList.remove('is-dragging');
+      const ms = Math.round((num / 1000) * (state.durationMs || 0));
       state.posBaseMs = ms;
       state.posBaseTs = performance.now();
       state.seeking = false;
@@ -4176,12 +4376,15 @@
 
     function onVolInput(val) {
       state.volDragging = true;
-      document.getElementById('vol-label').textContent = val + '%';
+      document.getElementById('vol-wrap')?.classList.add('is-dragging');
+      setVolumeSliderVisual(val);
     }
 
     async function onVolCommit(val) {
       const numVal = Math.max(0, Math.min(100, Math.round(Number(val))));
       state.volDragging = false;
+      document.getElementById('vol-wrap')?.classList.remove('is-dragging');
+      setVolumeSliderVisual(numVal);
       if (state.bridge) state.bridge.volume = numVal;
       try {
         await api('/api/volume', {
@@ -5560,7 +5763,7 @@
           miniBar.style.transform = `scaleX(${ratio.toFixed(4)})`;
         }
 
-        if (_sheetOpen && !_mobSeeking) {
+        if (!_mobSeeking) {
           const seekInput = document.getElementById('mob-np-seek');
           const curLbl = document.getElementById('mob-np-pos-cur');
           const durLbl = document.getElementById('mob-np-pos-dur');
@@ -5802,6 +6005,271 @@
         }, 250);
       });
       document.addEventListener('focusout', () => setTimeout(checkKeyboard, 80));
+    })();
+
+    /* ============ ZERO-LAG DUAL-END (MOBILE TOUCH + DESKTOP CLICK) PARTY FIREWORKS ============ */
+    (function initPartyFireworksEngine() {
+      try {
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          return;
+        }
+      } catch (_) {}
+
+      const canvas = document.createElement('canvas');
+      canvas.id = 'party-fx-canvas';
+      canvas.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(canvas);
+      const ctx = canvas.getContext('2d', { alpha: true });
+      if (!ctx) return;
+
+      // Spotify Party Neon Palette (RGB strings pre-computed -> zero string parsing during frames)
+      const PALETTE = [
+        '30, 215, 96',   // Spotify Emerald
+        '110, 231, 183', // Mint Glow
+        '253, 224, 71',  // Champagne Gold
+        '56, 189, 248',  // Electric Cyan
+        '251, 113, 133', // Party Coral
+        '192, 132, 252', // Neon Violet
+        '255, 255, 255'  // Starlight White
+      ];
+
+      const MAX_SPARKS = 135;
+      const MAX_RINGS = 10;
+      const sparks = new Array(MAX_SPARKS);
+      const rings = new Array(MAX_RINGS);
+      for (let i = 0; i < MAX_SPARKS; i++) {
+        sparks[i] = { active: false, x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0, age: 0, ttl: 0.5, size: 2, rgb: PALETTE[0] };
+      }
+      for (let i = 0; i < MAX_RINGS; i++) {
+        rings[i] = { active: false, x: 0, y: 0, age: 0, ttl: 0.28, maxR: 28, rgb: PALETTE[0] };
+      }
+
+      let sparkCursor = 0;
+      let ringCursor = 0;
+      let activeCount = 0;
+      let rafId = 0;
+      let lastFrameTs = 0;
+      let lastBurstTs = 0;
+      let lastSynthGuardTs = 0;
+      let dpr = 1;
+      let vw = 0;
+      let vh = 0;
+
+      function resizeCanvas() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        vw = window.innerWidth;
+        vh = window.innerHeight;
+        canvas.width = Math.max(1, Math.floor(vw * dpr));
+        canvas.height = Math.max(1, Math.floor(vh * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas, { passive: true });
+
+      function spawnRing(x, y, maxR, rgb, ttl) {
+        const r = rings[ringCursor];
+        ringCursor = (ringCursor + 1) % MAX_RINGS;
+        if (!r.active) activeCount++;
+        r.active = true;
+        r.x = x;
+        r.y = y;
+        r.age = 0;
+        r.ttl = ttl;
+        r.maxR = maxR;
+        r.rgb = rgb;
+      }
+
+      function spawnBurst(x, y, grand = false) {
+        if (document.hidden) return;
+        const now = performance.now();
+        if (!grand && (now - lastBurstTs) < 42) return;
+        lastBurstTs = now;
+
+        const count = grand ? 26 : 16;
+        const baseSpeed = grand ? 175 : 132;
+        spawnRing(x, y, grand ? 42 : 27, PALETTE[0], grand ? 0.34 : 0.25);
+        if (grand) spawnRing(x, y, 26, PALETTE[2], 0.26);
+
+        const angleStep = (Math.PI * 2) / count;
+        const phase = Math.random() * Math.PI * 2;
+        for (let i = 0; i < count; i++) {
+          const s = sparks[sparkCursor];
+          sparkCursor = (sparkCursor + 1) % MAX_SPARKS;
+          if (!s.active) activeCount++;
+
+          const ang = phase + i * angleStep + (Math.random() - 0.5) * 0.34;
+          const spd = baseSpeed * (0.52 + Math.random() * 0.68);
+          s.active = true;
+          s.x = x;
+          s.y = y;
+          s.px = x;
+          s.py = y;
+          s.vx = Math.cos(ang) * spd;
+          s.vy = Math.sin(ang) * spd - (grand ? 28 : 16);
+          s.age = 0;
+          s.ttl = (grand ? 0.52 : 0.42) + Math.random() * 0.16;
+          s.size = (grand ? 2.3 : 1.85) + Math.random() * 1.15;
+          s.rgb = PALETTE[(i + (Math.random() * 2 | 0)) % PALETTE.length];
+        }
+
+        if (!rafId) {
+          lastFrameTs = now;
+          rafId = requestAnimationFrame(tick);
+        }
+      }
+
+      function tick(ts) {
+        if (document.hidden) {
+          ctx.clearRect(0, 0, vw, vh);
+          for (let i = 0; i < MAX_SPARKS; i++) sparks[i].active = false;
+          for (let i = 0; i < MAX_RINGS; i++) rings[i].active = false;
+          activeCount = 0;
+          rafId = 0;
+          return;
+        }
+
+        const dt = Math.min(0.034, Math.max(0.004, (ts - lastFrameTs) / 1000));
+        lastFrameTs = ts;
+
+        ctx.clearRect(0, 0, vw, vh);
+        ctx.globalCompositeOperation = 'lighter';
+
+        let alive = 0;
+
+        for (let i = 0; i < MAX_RINGS; i++) {
+          const r = rings[i];
+          if (!r.active) continue;
+          r.age += dt;
+          if (r.age >= r.ttl) {
+            r.active = false;
+            continue;
+          }
+          alive++;
+          const p = r.age / r.ttl;
+          const ease = 1 - Math.pow(1 - p, 3);
+          const alpha = (1 - p) * 0.48;
+          ctx.beginPath();
+          ctx.arc(r.x, r.y, 3 + r.maxR * ease, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(${r.rgb}, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = 1.6 * (1 - p * 0.5);
+          ctx.stroke();
+        }
+
+        const drag = Math.pow(0.07, dt); // smooth frame-rate-independent air drag
+        for (let i = 0; i < MAX_SPARKS; i++) {
+          const s = sparks[i];
+          if (!s.active) continue;
+          s.age += dt;
+          if (s.age >= s.ttl) {
+            s.active = false;
+            continue;
+          }
+          alive++;
+          s.px = s.x;
+          s.py = s.y;
+          s.vx *= drag;
+          s.vy = s.vy * drag + 265 * dt; // subtle gravity arc
+          s.x += s.vx * dt;
+          s.y += s.vy * dt;
+
+          const p = s.age / s.ttl;
+          const alpha = Math.max(0, 1 - p * p);
+          const w = s.size * (1 - p * 0.45);
+
+          // Hardware-fast 2-pass glowing comet streak (zero shadowBlur!)
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(s.px, s.py);
+          ctx.lineTo(s.x, s.y);
+          ctx.strokeStyle = `rgba(${s.rgb}, ${(alpha * 0.34).toFixed(3)})`;
+          ctx.lineWidth = w * 2.3;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(s.px, s.py);
+          ctx.lineTo(s.x, s.y);
+          ctx.strokeStyle = `rgba(${s.rgb}, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = w;
+          ctx.stroke();
+        }
+
+        activeCount = alive;
+        if (alive > 0) {
+          rafId = requestAnimationFrame(tick);
+        } else {
+          ctx.clearRect(0, 0, vw, vh);
+          rafId = 0;
+        }
+      }
+
+      function isGrandTarget(target) {
+        if (!target || !target.closest) return false;
+        return Boolean(
+          target.closest('.sp-queue-btn, .big-green-play, #play-btn, #mob-mini-play, #mob-np-play, .sp-track-row, .short-card, .sp-card')
+        );
+      }
+
+      // Unified touch + mouse tap detector (never triggers while scrolling or dragging sliders!)
+      let pDownId = null;
+      let pStartX = 0;
+      let pStartY = 0;
+      let pStartTs = 0;
+      let pMoved = false;
+
+      if (window.PointerEvent) {
+        document.addEventListener('pointerdown', (ev) => {
+          if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+          pDownId = ev.pointerId;
+          pStartX = ev.clientX;
+          pStartY = ev.clientY;
+          pStartTs = performance.now();
+          pMoved = false;
+        }, { passive: true, capture: true });
+
+        document.addEventListener('pointermove', (ev) => {
+          if (ev.pointerId !== pDownId || pMoved) return;
+          const dx = ev.clientX - pStartX;
+          const dy = ev.clientY - pStartY;
+          if ((dx * dx + dy * dy) > 169) { // > 13px = scroll/drag gesture
+            pMoved = true;
+          }
+        }, { passive: true, capture: true });
+
+        document.addEventListener('pointerup', (ev) => {
+          if (ev.pointerId !== pDownId) return;
+          pDownId = null;
+          if (pMoved || (performance.now() - pStartTs) > 520) return;
+          lastSynthGuardTs = performance.now();
+          spawnBurst(ev.clientX, ev.clientY, isGrandTarget(ev.target));
+        }, { passive: true, capture: true });
+
+        document.addEventListener('pointercancel', () => { pDownId = null; }, { passive: true, capture: true });
+      }
+
+      // Fallback for synthetic `.click()` or older non-PointerEvent WebViews
+      document.addEventListener('click', (ev) => {
+        if ((performance.now() - lastSynthGuardTs) < 280) return;
+        let x = ev.clientX;
+        let y = ev.clientY;
+        if (!x && !y && ev.target && ev.target.getBoundingClientRect) {
+          const r = ev.target.getBoundingClientRect();
+          x = r.left + r.width / 2;
+          y = r.top + r.height / 2;
+        }
+        if (x || y) spawnBurst(x, y, isGrandTarget(ev.target));
+      }, { passive: true, capture: true });
+
+      window.PartyFireworks = {
+        burst: spawnBurst,
+        celebrateElement: (el) => {
+          if (!el || !el.getBoundingClientRect) return;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            spawnBurst(r.left + r.width / 2, r.top + r.height / 2, true);
+          }
+        },
+        activeParticles: () => activeCount,
+      };
     })();
 
     loadHomeFeed('', false);
