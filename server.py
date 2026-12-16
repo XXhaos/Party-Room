@@ -1139,6 +1139,24 @@ def _discover_local_home_hash() -> str | None:
     return None
 
 
+HOME_CHIPS_ONLY: list[dict[str, str]] = [
+    {"id": "music-chip", "label": "音乐"},
+    {"id": "podcasts-chip", "label": "播客"},
+]
+NON_MUSIC_SHELF_KEYWORDS = ("单集", "播客", "有声书", "推荐节目", "你的节目", "热门节目")
+
+
+def _normalize_home_facet(facet: str) -> str:
+    return "podcasts-chip" if facet.strip() == "podcasts-chip" else "music-chip"
+
+
+def _is_non_music_item(item: dict[str, Any]) -> bool:
+    if item.get("type") in ("episode", "show", "audiobook", "chapter"):
+        return True
+    uri = str(item.get("uri") or "")
+    return uri.startswith(("spotify:episode:", "spotify:show:", "spotify:audiobook:", "spotify:chapter:"))
+
+
 def _normalize_home_item(item_obj: dict[str, Any]) -> dict[str, Any] | None:
     content = item_obj.get("content") or {}
     cdata = content.get("data") or {}
@@ -1467,7 +1485,7 @@ class Orchestrator:
         with contextlib.suppress(Exception):
             if self.catalog.read_stored_credentials() is not None:
                 await self.catalog.get_tokens()
-                await self._fetch_and_store_spotify_home("", force_refresh=False)
+                await self._fetch_and_store_spotify_home("music-chip", force_refresh=False)
 
     async def stop(self) -> None:
         self.shutting_down = True
@@ -1786,10 +1804,37 @@ class Orchestrator:
                     now_m = time.monotonic()
                     now_wall = int(time.time())
                     for fk, fv in hobj.items():
+                        fk_str = str(fk)
+                        if fk_str not in ("music-chip", "podcasts-chip"):
+                            continue
                         if isinstance(fv, dict) and fv.get("authenticated") and fv.get("sections"):
-                            fetched_wall = int(fv.get("fetched_at") or 0)
-                            wall_age = max(0, now_wall - fetched_wall) if fetched_wall > 0 else 3600
-                            self._home_cache[str(fk)] = (now_m - wall_age, fv)
+                            fv["facet"] = fk_str
+                            fv["chips"] = [dict(c) for c in HOME_CHIPS_ONLY]
+                            if fk_str == "music-chip":
+                                fv["shortcuts"] = [
+                                    it for it in (fv.get("shortcuts") or [])
+                                    if isinstance(it, dict) and not _is_non_music_item(it)
+                                ]
+                                clean_secs = []
+                                for sec in fv.get("sections") or []:
+                                    if not isinstance(sec, dict):
+                                        continue
+                                    stitle = str(sec.get("title") or "")
+                                    if any(kw in stitle for kw in NON_MUSIC_SHELF_KEYWORDS):
+                                        continue
+                                    sitems = [
+                                        it for it in (sec.get("items") or [])
+                                        if isinstance(it, dict) and not _is_non_music_item(it)
+                                    ]
+                                    if sitems:
+                                        sec_copy = dict(sec)
+                                        sec_copy["items"] = sitems
+                                        clean_secs.append(sec_copy)
+                                fv["sections"] = clean_secs
+                            if fv.get("sections"):
+                                fetched_wall = int(fv.get("fetched_at") or 0)
+                                wall_age = max(0, now_wall - fetched_wall) if fetched_wall > 0 else 3600
+                                self._home_cache[fk_str] = (now_m - wall_age, fv)
 
     def _save_home_cache_sync(self) -> None:
         with contextlib.suppress(Exception):
@@ -2646,15 +2691,12 @@ class Orchestrator:
             "speaker_ip": jbl_ip,
         }
 
-    async def fetch_spotify_home(self, facet: str = "", force_refresh: bool = False) -> dict[str, Any]:
+    async def fetch_spotify_home(self, facet: str = "music-chip", force_refresh: bool = False) -> dict[str, Any]:
         """
         Fetch personalized official Spotify Home recommendations via Pathfinder GraphQL.
-        Fast Stale-While-Revalidate (SWR) + disk persistence:
-          - Fresh cache (<10m): returns in <1ms
-          - Stale cache (>=10m, non-forced): returns cached shelves immediately (<1ms) & refreshes in background
-          - Manual refresh (`换一批`): fetches fresh shelves synchronously (respecting 20s cooldown)
+        Defaults to pure Music (`music-chip`); Podcasts (`podcasts-chip`) only loaded on explicit tab switch.
         """
-        facet = facet.strip()
+        facet = _normalize_home_facet(facet)
         now = time.monotonic()
         cached_entry = self._home_cache.get(facet)
         if cached_entry is not None and not force_refresh:
@@ -2667,6 +2709,7 @@ class Orchestrator:
         return await self._fetch_and_store_spotify_home(facet, force_refresh=force_refresh)
 
     async def _refresh_home_bg(self, facet: str) -> None:
+        facet = _normalize_home_facet(facet)
         try:
             await self._fetch_and_store_spotify_home(facet, force_refresh=True)
         except Exception as exc:
@@ -2674,8 +2717,9 @@ class Orchestrator:
         finally:
             self._home_refreshing_facets.discard(facet)
 
-    async def _fetch_and_store_spotify_home(self, facet: str = "", force_refresh: bool = False) -> dict[str, Any]:
-        facet = facet.strip()
+    async def _fetch_and_store_spotify_home(self, facet: str = "music-chip", force_refresh: bool = False) -> dict[str, Any]:
+        facet = _normalize_home_facet(facet)
+        is_music_tab = facet != "podcasts-chip"
         async with self._home_fetch_lock:
             now = time.monotonic()
             cached_entry = self._home_cache.get(facet)
@@ -2696,11 +2740,7 @@ class Orchestrator:
                     "authenticated": False,
                     "facet": facet,
                     "greeting": "欢迎使用",
-                    "chips": [
-                        {"id": "", "label": "全部"},
-                        {"id": "music-chip", "label": "音乐"},
-                        {"id": "podcasts-chip", "label": "播客"},
-                    ],
+                    "chips": [dict(c) for c in HOME_CHIPS_ONLY],
                     "shortcuts": [],
                     "sections": [],
                 }
@@ -2774,23 +2814,7 @@ class Orchestrator:
                 or "为你推荐"
             )
 
-            chips = [{"id": "", "label": "全部"}]
-            seen_chip_ids = {""}
-            for ch in home.get("homeChips") or []:
-                if not isinstance(ch, dict):
-                    continue
-                cid = str(ch.get("id") or "").strip()
-                if not cid or cid in seen_chip_ids or cid == "audiobooks-chip":
-                    continue
-                lbl_obj = ch.get("label") or {}
-                lbl = str(lbl_obj.get("transformedLabel") or lbl_obj.get("translatedBaseText") or cid).strip()
-                chips.append({"id": cid, "label": lbl})
-                seen_chip_ids.add(cid)
-            if len(chips) == 1:
-                chips.extend([
-                    {"id": "music-chip", "label": "音乐"},
-                    {"id": "podcasts-chip", "label": "播客"},
-                ])
+            chips = [dict(c) for c in HOME_CHIPS_ONLY]
 
             shortcuts: list[dict[str, Any]] = []
             sections: list[dict[str, Any]] = []
@@ -2816,6 +2840,10 @@ class Orchestrator:
                     cand_dn = sec_title[3:-6].strip()
                     if cand_dn and not _is_opaque_spotify_uid(cand_dn):
                         self.display_name = cand_dn
+
+                if is_music_tab and any(kw in sec_title for kw in NON_MUSIC_SHELF_KEYWORDS):
+                    continue
+
                 sub_obj = sdata.get("subtitle") or {}
                 sec_sub = str(
                     sub_obj.get("transformedLabel")
@@ -2839,6 +2867,8 @@ class Orchestrator:
                                     break
                     norm = _normalize_home_item(entry)
                     if not norm or norm["uri"] in seen_uris:
+                        continue
+                    if is_music_tab and _is_non_music_item(norm):
                         continue
                     seen_uris.add(norm["uri"])
                     parsed_list.append(norm)

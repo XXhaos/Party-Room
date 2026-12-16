@@ -2398,8 +2398,7 @@
           <section id="view-home">
             <div class="stage-sticky-bar">
               <div id="home-chips" class="chip-row">
-                <button class="chip active" onclick="selectHomeFacet('')">全部</button>
-                <button class="chip" onclick="selectHomeFacet('music-chip')">音乐</button>
+                <button class="chip active" onclick="selectHomeFacet('music-chip')">音乐</button>
                 <button class="chip" onclick="selectHomeFacet('podcasts-chip')">播客</button>
               </div>
               <button class="top-pill" style="height:30px; font-size:11px;" onclick="loadHomeFeed(state.homeFacet, true)" title="重新拉取最新推荐">
@@ -2912,9 +2911,9 @@
       status: null,
       auth: null,
       bridge: {},
-      stageView: 'home',       // 'home' | 'context' | 'search'
+      stageView: 'home',       // 'home' | 'context' | 'search' | 'nowplaying'
       prevStageView: 'home',
-      homeFacet: '',
+      homeFacet: 'music-chip',
       homeLoadedForUser: null,
       libSub: 'playlists',
       libItems: [],
@@ -3676,16 +3675,19 @@
       }
     }
 
-    /* ============ OFFICIAL SPOTIFY HOME FEED ============ */
+    /* ============ OFFICIAL SPOTIFY HOME FEED (PURE MUSIC DEFAULT) ============ */
     function selectHomeFacet(facet) {
-      state.homeFacet = facet;
-      loadHomeFeed(facet, false);
+      const normalized = facet === 'podcasts-chip' ? 'podcasts-chip' : 'music-chip';
+      state.homeFacet = normalized;
+      loadHomeFeed(normalized, false);
     }
 
     let _homeInFlightKey = null;
     let _homeInFlightPromise = null;
 
-    async function loadHomeFeed(facet = '', forceRefresh = false) {
+    async function loadHomeFeed(facet = 'music-chip', forceRefresh = false) {
+      facet = facet === 'podcasts-chip' ? 'podcasts-chip' : 'music-chip';
+      state.homeFacet = facet;
       const fKey = `${facet}|${forceRefresh ? '1' : '0'}`;
       if (_homeInFlightPromise && _homeInFlightKey === fKey) {
         return _homeInFlightPromise;
@@ -3701,13 +3703,13 @@
 
         try {
           const qs = new URLSearchParams();
-          if (facet) qs.set('facet', facet);
+          qs.set('facet', facet);
           if (forceRefresh) qs.set('refresh', '1');
           const data = await api('/api/home' + (qs.toString() ? `?${qs}` : ''));
 
-          // Render Chips
-          const chips = (data && data.chips && data.chips.length) ? data.chips : [
-            { id: '', label: '全部' },
+          // Render Chips (only 音乐 & 播客, no 全部)
+          const rawChips = (data && Array.isArray(data.chips)) ? data.chips.filter(c => c && c.id) : [];
+          const chips = rawChips.length ? rawChips : [
             { id: 'music-chip', label: '音乐' },
             { id: 'podcasts-chip', label: '播客' },
           ];
@@ -6272,7 +6274,7 @@
       };
     })();
 
-    loadHomeFeed('', false);
+    loadHomeFeed('music-chip', false);
     connectWS();
   </script>
 </body>
