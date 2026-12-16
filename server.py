@@ -1777,7 +1777,12 @@ class Orchestrator:
         self._profile_lock = asyncio.Lock()
         self.custom_queue: list[dict[str, Any]] = []
         self.skipped_context_uris: list[str] = []
-        self._resume_context: tuple[str, str] | None = None
+        self._in_custom_detour: bool = False
+        self._detour_active_uri: str = ""
+        self._detour_repeat_ctx: bool = False
+        self._saved_context_uri: str = ""
+        self._saved_context_queue: list[dict[str, Any]] = []
+        self._history_stack: list[dict[str, Any]] = []
         self.wifi_share: dict[str, Any] = {
             "ssid": "",
             "password": "",
@@ -2434,7 +2439,7 @@ class Orchestrator:
                 if cached and self._apply_meta_to_track_dict(tr, cached):
                     any_changed = True
 
-        for entry in self.soloist.upcoming_queue:
+        for entry in (*self.soloist.upcoming_queue, *self._saved_context_queue):
             u = str(entry.get("uri") or "")
             tr = entry.get("track")
             if not isinstance(tr, dict):
@@ -2617,6 +2622,170 @@ class Orchestrator:
         self._maybe_prefetch_active_lyrics()
 
     # ============ SERVER-AUTHORITATIVE SHARED QUEUE ============
+    @staticmethod
+    def _is_multi_track_context(uri: str | None) -> bool:
+        u = str(uri or "").strip()
+        return u.startswith((
+            "spotify:playlist:",
+            "spotify:album:",
+            "spotify:artist:",
+            "spotify:station:",
+            "spotify:user:",
+            "spotify:collection",
+            "spotify:show:",
+        ))
+
+    @staticmethod
+    def _is_bogus_single_track_repeat(upcoming: list[dict[str, Any]], cur_uri: str) -> bool:
+        """
+        Detect Soloist's 1-track repeat_context artifact where playing a standalone
+        spotify:track:... with repeat_context=True fills upcoming_queue with 30 identical
+        copies of that single track.
+        """
+        if not upcoming:
+            return False
+        uris = {str(e.get("uri") or "") for e in upcoming if e.get("uri")}
+        if len(uris) == 1:
+            only_uri = next(iter(uris))
+            if cur_uri and only_uri == cur_uri:
+                return True
+            if len(upcoming) >= 3:
+                return True
+        return False
+
+    def _sync_external_context_takeover(self) -> None:
+        if not self._in_custom_detour:
+            return
+        cur_uri = str((self.soloist.current_track or {}).get("uri") or "")
+        if not cur_uri or cur_uri == self._detour_active_uri:
+            return
+        raw_up = self.soloist.upcoming_queue
+        if (
+            self._is_multi_track_context(self.soloist.context_uri)
+            and raw_up
+            and not self._is_bogus_single_track_repeat(raw_up, cur_uri)
+        ):
+            # External Spotify Connect client started a fresh multi-track playlist/album
+            self._in_custom_detour = False
+            self._detour_active_uri = ""
+            self._detour_repeat_ctx = False
+            self._saved_context_queue.clear()
+            self._saved_context_uri = ""
+            self.skipped_context_uris.clear()
+
+    def _effective_context_upcoming(self) -> list[dict[str, Any]]:
+        self._sync_external_context_takeover()
+        if self._in_custom_detour:
+            return self._saved_context_queue
+        cur_uri = str((self.soloist.current_track or {}).get("uri") or "")
+        raw_up = self.soloist.upcoming_queue
+        if self._is_bogus_single_track_repeat(raw_up, cur_uri):
+            return []
+        return raw_up
+
+    def _drain_skips_into_saved_context(self) -> None:
+        if not self.skipped_context_uris or not self._saved_context_queue:
+            self.skipped_context_uris.clear()
+            return
+        skip_budget: dict[str, int] = {}
+        for u in self.skipped_context_uris:
+            skip_budget[u] = skip_budget.get(u, 0) + 1
+        filtered: list[dict[str, Any]] = []
+        for entry in self._saved_context_queue:
+            u = str(entry.get("uri") or "")
+            if not u:
+                continue
+            if skip_budget.get(u, 0) > 0:
+                skip_budget[u] -= 1
+                continue
+            filtered.append(entry)
+        self._saved_context_queue = filtered
+        self.skipped_context_uris.clear()
+
+    def _push_current_to_history(self) -> None:
+        cur_tr = self.soloist.current_track
+        if not isinstance(cur_tr, dict):
+            return
+        cu = str(cur_tr.get("uri") or "").strip()
+        if not cu:
+            return
+        if self._history_stack and self._history_stack[-1].get("uri") == cu:
+            return
+        self._history_stack.append({
+            "uri": cu,
+            "track": dict(cur_tr),
+        })
+        if len(self._history_stack) > 30:
+            self._history_stack = self._history_stack[-30:]
+
+    async def _enter_detour_if_needed(self, prepend_intercepted_uri: str = "") -> None:
+        if not self._in_custom_detour:
+            cur_uri = str((self.soloist.current_track or {}).get("uri") or "")
+            raw_up = self.soloist.upcoming_queue
+            clean_up = [] if self._is_bogus_single_track_repeat(raw_up, cur_uri) else list(raw_up)
+
+            skip_budget: dict[str, int] = {}
+            for u in self.skipped_context_uris:
+                skip_budget[u] = skip_budget.get(u, 0) + 1
+
+            saved: list[dict[str, Any]] = []
+            for entry in clean_up:
+                u = str(entry.get("uri") or "")
+                if not u:
+                    continue
+                if skip_budget.get(u, 0) > 0:
+                    skip_budget[u] -= 1
+                    continue
+                tr = entry.get("track")
+                saved.append({
+                    "uri": u,
+                    "provider": "context",
+                    "track": dict(tr) if isinstance(tr, dict) else {"uri": u, "name": "加载中...", "artist_names": []},
+                })
+
+            prep_u = prepend_intercepted_uri.strip()
+            if prep_u and prep_u not in self.skipped_context_uris:
+                if not saved or saved[0].get("uri") != prep_u:
+                    cached_tr = self.catalog.get_cached_track_sync(prep_u)
+                    saved.insert(0, {
+                        "uri": prep_u,
+                        "provider": "context",
+                        "track": dict(cached_tr) if isinstance(cached_tr, dict) else {"uri": prep_u, "name": "加载中...", "artist_names": []},
+                    })
+
+            self.skipped_context_uris.clear()
+            self._saved_context_queue = saved
+            self._saved_context_uri = (
+                str(self.soloist.context_uri or "")
+                if self._is_multi_track_context(self.soloist.context_uri)
+                else ""
+            )
+            self._in_custom_detour = True
+        else:
+            self._drain_skips_into_saved_context()
+
+        if self.soloist.repeat_context and not self.soloist.repeat_track:
+            self._detour_repeat_ctx = True
+            with contextlib.suppress(Exception):
+                await self.soloist.cmd_repeat_context(False)
+
+    async def _play_single_in_detour(self, track_uri: str, *, prepend_intercepted_uri: str = "") -> None:
+        await self._enter_detour_if_needed(prepend_intercepted_uri=prepend_intercepted_uri)
+        self._detour_active_uri = track_uri
+        await self.soloist.cmd_play(uri=track_uri)
+
+    async def _exit_detour_and_restore_repeat(self) -> None:
+        want_rep = self._detour_repeat_ctx
+        self._in_custom_detour = False
+        self._detour_active_uri = ""
+        self._detour_repeat_ctx = False
+        self._saved_context_queue.clear()
+        self._saved_context_uri = ""
+        self.skipped_context_uris.clear()
+        if want_rep and not self.soloist.repeat_track:
+            with contextlib.suppress(Exception):
+                await self.soloist.cmd_repeat_context(True)
+
     def get_combined_queue(self) -> dict[str, Any]:
         self._overlay_cached_metadata_sync()
         cur_tr = self.soloist.current_track
@@ -2634,7 +2803,7 @@ class Orchestrator:
         for u in self.skipped_context_uris:
             skip_budget[u] = skip_budget.get(u, 0) + 1
 
-        for idx, entry in enumerate(self.soloist.upcoming_queue):
+        for idx, entry in enumerate(self._effective_context_upcoming()):
             u = str(entry.get("uri") or "")
             if not u:
                 continue
@@ -2682,9 +2851,9 @@ class Orchestrator:
         if not uri.startswith(("spotify:track:", "spotify:episode:")):
             raise ValueError("仅支持将单曲或单集加入播放队列")
         meta = await self._resolve_track_meta(uri, track_hint)
-        # If no track is loaded at all, start playing immediately so the room isn't silent
+        # If no track is loaded at all, start playing immediately in detour mode (0 self-repeat pollution)
         if self.soloist.current_track is None and not self.custom_queue and self.soloist.is_configured:
-            await self.soloist.cmd_play(uri=uri)
+            await self._play_single_in_detour(uri)
             await self.broadcast_bridge_state()
             return self.get_combined_queue(), True
 
@@ -2767,10 +2936,14 @@ class Orchestrator:
         self.custom_queue.clear()
         self._save_shared_queue()
         if scope == "all":
-            for entry in self.soloist.upcoming_queue:
-                u = str(entry.get("uri") or "")
-                if u:
-                    self.skipped_context_uris.append(u)
+            if self._in_custom_detour:
+                self._saved_context_queue.clear()
+                self.skipped_context_uris.clear()
+            else:
+                for entry in self._effective_context_upcoming():
+                    u = str(entry.get("uri") or "")
+                    if u:
+                        self.skipped_context_uris.append(u)
         await self.broadcast_bridge_state()
         return self.get_combined_queue()
 
@@ -2784,105 +2957,135 @@ class Orchestrator:
                 target_idx = i
                 break
         if target_idx == -1 and uri:
-            await self.soloist.cmd_play(uri=uri)
+            self._push_current_to_history()
+            await self._play_single_in_detour(uri)
             await self.broadcast_bridge_state()
             return
         if target_idx == -1:
             return
         chosen = combined[target_idx]
-        # Consume items 0..target_idx
+        self._push_current_to_history()
+        # Snapshot live playlist context BEFORE calling cmd_play on the single track!
+        await self._enter_detour_if_needed()
+        consumed_ctx = 0
         for entry in combined[: target_idx + 1]:
             eqid = str(entry.get("qid") or "")
             if eqid.startswith("ctx:"):
-                self.skipped_context_uris.append(entry["uri"])
+                consumed_ctx += 1
             else:
                 self.custom_queue = [it for it in self.custom_queue if it["qid"] != eqid]
+        if consumed_ctx > 0 and self._saved_context_queue:
+            self._saved_context_queue = self._saved_context_queue[consumed_ctx:]
         self._save_shared_queue()
-        await self.soloist.cmd_play(uri=chosen["uri"])
+        await self._play_single_in_detour(chosen["uri"])
         await self.broadcast_bridge_state()
 
     async def player_play(self, uri: str = "", skip_to_uri: str = "") -> None:
-        if uri and not uri.startswith("spotify:track:"):
-            self.skipped_context_uris.clear()
-            self._resume_context = None
-        await self.soloist.cmd_play(uri=uri, skip_to_uri=skip_to_uri)
+        self._push_current_to_history()
+        if uri and not uri.startswith(("spotify:track:", "spotify:episode:")) and not skip_to_uri:
+            await self._exit_detour_and_restore_repeat()
+            await self.soloist.cmd_play(uri=uri)
+            return
+        target = skip_to_uri or uri
+        if target:
+            await self._play_single_in_detour(target)
+        else:
+            await self.soloist.cmd_play()
+
+    async def _advance_next_from_detour_or_context(self, *, prepend_intercepted_uri: str = "") -> bool:
+        if self.custom_queue:
+            self._push_current_to_history()
+            nxt = self.custom_queue.pop(0)
+            self._save_shared_queue()
+            await self._play_single_in_detour(nxt["uri"], prepend_intercepted_uri=prepend_intercepted_uri)
+            await self.broadcast_bridge_state()
+            return True
+
+        if self._in_custom_detour:
+            self._drain_skips_into_saved_context()
+            if self._saved_context_queue:
+                self._push_current_to_history()
+                nxt_ctx = self._saved_context_queue.pop(0)
+                if self._detour_repeat_ctx:
+                    self._saved_context_queue.append(dict(nxt_ctx))
+                await self._play_single_in_detour(nxt_ctx["uri"])
+                await self.broadcast_bridge_state()
+                return True
+            if self._detour_repeat_ctx and self._saved_context_uri:
+                ctx_u = self._saved_context_uri
+                self._push_current_to_history()
+                await self._exit_detour_and_restore_repeat()
+                await self.soloist.cmd_play(uri=ctx_u)
+                await self.broadcast_bridge_state()
+                return True
+            await self._exit_detour_and_restore_repeat()
+            return False
+
+        return False
 
     async def player_next(self, target_uri: str = "") -> None:
         if target_uri:
             await self.queue_jump("", target_uri)
             return
-        if self.custom_queue:
-            nxt = self.custom_queue.pop(0)
-            self._save_shared_queue()
-            # Remember where context was if not already saved
-            if self._resume_context is None and self.soloist.context_uri and self.soloist.upcoming_queue:
-                for entry in self.soloist.upcoming_queue:
-                    u = str(entry.get("uri") or "")
-                    if u and u not in self.skipped_context_uris:
-                        self._resume_context = (self.soloist.context_uri, u)
-                        break
-            await self.soloist.cmd_play(uri=nxt["uri"])
-            await self.broadcast_bridge_state()
+        if await self._advance_next_from_detour_or_context():
             return
-        if self._resume_context is not None:
-            ctx_u, res_u = self._resume_context
-            self._resume_context = None
-            await self.soloist.cmd_play(uri=ctx_u, skip_to_uri=res_u)
-            await self.broadcast_bridge_state()
-            return
-        # Check if raw upcoming[0] was deleted by user
+        # Outside detour: if user deleted upcoming_queue[0], jump cleanly into first remaining track
         if self.soloist.upcoming_queue and self.skipped_context_uris:
             raw_first = str(self.soloist.upcoming_queue[0].get("uri") or "")
             if raw_first in self.skipped_context_uris:
                 combined_next = self.get_combined_queue()["next_tracks"]
                 if combined_next:
-                    nxt_valid = combined_next[0]["uri"]
-                    # Clear skipped prefixes up to nxt_valid
-                    for raw_e in self.soloist.upcoming_queue:
-                        ru = str(raw_e.get("uri") or "")
-                        if ru == nxt_valid:
-                            break
-                        if ru in self.skipped_context_uris:
-                            self.skipped_context_uris.remove(ru)
-                    await self.soloist.cmd_play(
-                        uri=str(self.soloist.context_uri or ""), skip_to_uri=nxt_valid
-                    )
-                    await self.broadcast_bridge_state()
+                    await self.queue_jump(combined_next[0]["qid"], combined_next[0]["uri"])
                     return
+        self._push_current_to_history()
         await self.soloist.cmd_next()
+
+    async def player_prev(self) -> None:
+        if self.soloist.current_position_ms() > 5000:
+            await self.soloist.cmd_seek(0)
+            return
+        if (self._in_custom_detour or not self._is_multi_track_context(self.soloist.context_uri)) and self._history_stack:
+            cur_tr = self.soloist.current_track
+            if isinstance(cur_tr, dict) and cur_tr.get("uri"):
+                cu = str(cur_tr["uri"])
+                if cu.startswith(("spotify:track:", "spotify:episode:")):
+                    if not self.custom_queue or self.custom_queue[0].get("uri") != cu:
+                        self.custom_queue.insert(0, {
+                            "qid": uuid.uuid4().hex[:10],
+                            "uri": cu,
+                            "provider": "queue",
+                            "track": dict(cur_tr),
+                        })
+                        self._save_shared_queue()
+            prev_it = self._history_stack.pop()
+            await self._play_single_in_detour(str(prev_it["uri"]))
+            await self.broadcast_bridge_state()
+            return
+        await self.soloist.cmd_prev()
 
     async def _on_soloist_auto_advance(
         self, kind: str, prev_uri: str, new_uri: str, ctx_uri: str
     ) -> bool:
-        """Intercept Soloist natural track-end / auto-advance so custom_queue & deleted tracks are honored."""
+        """Intercept Soloist natural track-end / auto-advance so custom_queue & preserved playlist are honored."""
         if self.soloist.repeat_track:
             return False
-        if self.custom_queue:
-            if kind == "track_changed" and ctx_uri and new_uri and self._resume_context is None:
-                self._resume_context = (ctx_uri, new_uri)
-            nxt = self.custom_queue.pop(0)
-            self._save_shared_queue()
-            asyncio.create_task(self._play_and_broadcast_auto(nxt["uri"]))
-            return True
-        if kind == "track_ended" and self._resume_context is not None:
-            rc_ctx, rc_track = self._resume_context
-            self._resume_context = None
-            asyncio.create_task(self._play_and_broadcast_auto(rc_ctx, rc_track))
+        if self.custom_queue or self._in_custom_detour:
+            prep_u = new_uri if (kind == "track_changed" and not self._in_custom_detour) else ""
+            asyncio.create_task(self._auto_advance_detour_task(prep_u))
             return True
         if kind == "track_changed" and new_uri and new_uri in self.skipped_context_uris:
             self.skipped_context_uris.remove(new_uri)
             combined_next = self.get_combined_queue()["next_tracks"]
             if combined_next:
-                asyncio.create_task(self._play_and_broadcast_auto(ctx_uri or "", combined_next[0]["uri"]))
+                asyncio.create_task(self.queue_jump(combined_next[0]["qid"], combined_next[0]["uri"]))
             else:
                 asyncio.create_task(self.soloist.cmd_next())
             return True
         return False
 
-    async def _play_and_broadcast_auto(self, uri: str, skip_to_uri: str = "") -> None:
+    async def _auto_advance_detour_task(self, prepend_intercepted_uri: str = "") -> None:
         with contextlib.suppress(Exception):
-            await self.soloist.cmd_play(uri=uri, skip_to_uri=skip_to_uri)
-            await self.broadcast_bridge_state()
+            await self._advance_next_from_detour_or_context(prepend_intercepted_uri=prepend_intercepted_uri)
 
     # ============ GUEST WIFI + PAGE SHARE ============
     @staticmethod
@@ -3005,6 +3208,8 @@ class Orchestrator:
         net_st = self.net.status_dict()["runtime"]
         safe_fb = self._safe_username(self._catalog_username)
         playback_st = self.soloist.playback_status_dict(fallback_username=safe_fb)
+        if playback_st is not None and self._in_custom_detour and self._detour_repeat_ctx:
+            playback_st["repeat_context"] = True
         if playback_st is not None and _is_opaque_spotify_uid(str(playback_st.get("username") or "")):
             playback_st["username"] = self.display_name or "Spotify 已登录"
         if playback_st is None and self._catalog_username:
@@ -4241,15 +4446,24 @@ def create_app(orch: Orchestrator) -> web.Application:
             elif cmd == "next":
                 await orch.player_next(target_uri=str(body.get("uri") or ""))
             elif cmd == "prev":
-                await orch.soloist.cmd_prev()
+                await orch.player_prev()
             elif cmd == "seek":
                 await orch.soloist.cmd_seek(int(body.get("position") or 0))
             elif cmd == "shuffle_context":
                 await orch.soloist.cmd_shuffle(bool(body.get("shuffle_context", False)))
             elif cmd == "repeat_context":
-                await orch.soloist.cmd_repeat_context(bool(body.get("repeat_context", False)))
+                want_rc = bool(body.get("repeat_context", False))
+                if orch._in_custom_detour:
+                    orch._detour_repeat_ctx = want_rc
+                    await orch.soloist.cmd_repeat_track(False)
+                    await orch.soloist.cmd_repeat_context(False)
+                else:
+                    await orch.soloist.cmd_repeat_context(want_rc)
             elif cmd == "repeat_track":
-                await orch.soloist.cmd_repeat_track(bool(body.get("repeat_track", False)))
+                want_rt = bool(body.get("repeat_track", False))
+                if want_rt:
+                    orch._detour_repeat_ctx = False
+                await orch.soloist.cmd_repeat_track(want_rt)
             else:
                 return web.json_response({"error": f"未知播放指令: {cmd}"}, status=404)
             await orch.broadcast_bridge_state()
