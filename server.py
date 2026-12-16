@@ -4015,9 +4015,9 @@ def create_app(orch: Orchestrator) -> web.Application:
     async def handle_manifest(_req: web.Request) -> web.Response:
         manifest = {
             "id": "/",
-            "name": "Party Room · JBL Authentics 200 共享音乐中心",
-            "short_name": "Party Room",
-            "description": "局域网免登录 Spotify 无损点歌、实时共享队列与 AirPlay 2 音响控制",
+            "name": "579's Jam",
+            "short_name": "579's Jam",
+            "description": "局域网免登录无损点歌与实时共享队列",
             "lang": "zh-CN",
             "start_url": "/",
             "scope": "/",
