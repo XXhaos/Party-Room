@@ -2280,6 +2280,109 @@
     @media (max-width: 340px) {
       .party-dual-row { grid-template-columns: minmax(0, 1fr); }
     }
+
+    /* ============ OPENLIST-STYLE FROSTED GLASS WELCOME POPUP ============ */
+    .welcome-notify {
+      position: fixed;
+      top: 16px;
+      right: 18px;
+      z-index: 9600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-width: 310px;
+      max-width: min(440px, calc(100vw - 32px));
+      padding: 13px 12px 13px 18px;
+      border-radius: 10px;
+      background: rgba(34, 38, 44, 0.76);
+      backdrop-filter: blur(14px) saturate(155%);
+      -webkit-backdrop-filter: blur(14px) saturate(155%);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      color: #ecedee;
+      opacity: 0;
+      transform: translate3d(38px, 0, 0) scale(0.985);
+      pointer-events: none;
+      will-change: transform, opacity;
+      transition:
+        opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+        transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .welcome-notify.is-visible {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+      pointer-events: auto;
+    }
+    .welcome-notify.is-leaving {
+      opacity: 0;
+      transform: translate3d(28px, 0, 0) scale(0.985);
+      pointer-events: none;
+    }
+    .welcome-notify-body {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 15.5px;
+      font-weight: 500;
+      line-height: 1.45;
+      letter-spacing: 0.15px;
+      color: #f1f3f5;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .welcome-notify-close {
+      flex: 0 0 auto;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: rgba(236, 237, 238, 0.72);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: background-color 0.16s ease, color 0.16s ease;
+    }
+    .welcome-notify-close:hover {
+      background: rgba(255, 255, 255, 0.11);
+      color: #ffffff;
+    }
+    .welcome-notify-close:active {
+      background: rgba(255, 255, 255, 0.16);
+    }
+    @media (max-width: 860px) {
+      .welcome-notify {
+        top: max(14px, calc(env(safe-area-inset-top, 0px) + 10px));
+        left: 14px;
+        right: 14px;
+        min-width: 0;
+        max-width: none;
+        padding: 13px 11px 13px 16px;
+        border-radius: 10px;
+        transform: translate3d(0, -18px, 0) scale(0.985);
+      }
+      .welcome-notify.is-visible {
+        transform: translate3d(0, 0, 0) scale(1);
+      }
+      .welcome-notify.is-leaving {
+        transform: translate3d(0, -16px, 0) scale(0.985);
+      }
+      .welcome-notify-body {
+        font-size: 15px;
+      }
+      .welcome-notify-close {
+        width: 32px;
+        height: 32px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .welcome-notify {
+        transition: opacity 0.18s ease;
+        transform: none !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -2748,6 +2851,16 @@
   </section>
 
   <div id="toast"></div>
+
+  <!-- OpenList-Style Frosted Glass Welcome Notification -->
+  <div id="welcome-notify" class="welcome-notify" role="status" aria-live="polite" aria-atomic="true">
+    <div class="welcome-notify-body">Welcome to 579's Jam.🥳🥳🥳</div>
+    <button type="button" id="welcome-notify-close" class="welcome-notify-close" aria-label="关闭欢迎提示" title="关闭">
+      <svg width="13" height="13" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+        <path fill="currentColor" d="M2.64 1.27L7.5 6.13l4.84-4.84A.92.92 0 0 1 13 1a1 1 0 0 1 1 1a.9.9 0 0 1-.27.66L8.84 7.5l4.89 4.89A.9.9 0 0 1 14 13a1 1 0 0 1-1 1a.92.92 0 0 1-.69-.27L7.5 8.87l-4.85 4.85A.92.92 0 0 1 2 14a1 1 0 0 1-1-1a.9.9 0 0 1 .27-.66L6.16 7.5L1.27 2.61A.9.9 0 0 1 1 2a1 1 0 0 1 1-1c.24.003.47.1.64.27z"/>
+      </svg>
+    </button>
+  </div>
 
   <!-- Minimalist Party Room QR Modal (with Secondary Settings Subpage) -->
   <div id="qr-modal" class="modal-mask" onclick="if(event.target===this)closeQrModal()">
@@ -6399,6 +6512,80 @@
     })();
 
     connectWS();
+
+    /* ============ OPENLIST-STYLE WELCOME POPUP CONTROLLER ============ */
+    (function initWelcomeNotify() {
+      const el = document.getElementById('welcome-notify');
+      const closeBtn = document.getElementById('welcome-notify-close');
+      if (!el) return;
+
+      const AUTO_CLOSE_MS = 5000;
+      let timerId = 0;
+      let remainMs = AUTO_CLOSE_MS;
+      let startedAt = 0;
+      let dismissed = false;
+
+      function dismissWelcome() {
+        if (dismissed) return;
+        dismissed = true;
+        clearTimeout(timerId);
+        el.classList.remove('is-visible');
+        el.classList.add('is-leaving');
+        setTimeout(() => {
+          if (el.parentNode) el.style.display = 'none';
+        }, 360);
+      }
+
+      function armAutoClose(ms) {
+        clearTimeout(timerId);
+        startedAt = performance.now();
+        remainMs = ms;
+        timerId = window.setTimeout(dismissWelcome, ms);
+      }
+
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          dismissWelcome();
+        });
+      }
+
+      el.addEventListener('mouseenter', () => {
+        if (dismissed) return;
+        clearTimeout(timerId);
+        const elapsed = performance.now() - startedAt;
+        remainMs = Math.max(1400, remainMs - elapsed);
+      });
+
+      el.addEventListener('mouseleave', () => {
+        if (dismissed) return;
+        armAutoClose(remainMs);
+      });
+
+      // Mobile upward-swipe gesture to dismiss smoothly
+      let touchStartY = null;
+      el.addEventListener('touchstart', (ev) => {
+        if (ev.touches && ev.touches.length === 1) {
+          touchStartY = ev.touches[0].clientY;
+        }
+      }, { passive: true });
+      el.addEventListener('touchmove', (ev) => {
+        if (touchStartY === null || !ev.touches || !ev.touches.length) return;
+        if ((touchStartY - ev.touches[0].clientY) > 16) {
+          touchStartY = null;
+          dismissWelcome();
+        }
+      }, { passive: true });
+      el.addEventListener('touchend', () => { touchStartY = null; }, { passive: true });
+
+      window.requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          if (dismissed) return;
+          el.classList.add('is-visible');
+          armAutoClose(AUTO_CLOSE_MS);
+        }, 80);
+      });
+    })();
 
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       window.addEventListener('load', () => {
