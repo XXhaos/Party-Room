@@ -2407,12 +2407,7 @@
             </div>
 
             <div id="home-shorts-box"></div>
-            <div id="home-shelves-box">
-              <div class="skeleton-grid">
-                <div class="skel-card"></div><div class="skel-card"></div>
-                <div class="skel-card"></div><div class="skel-card"></div>
-              </div>
-            </div>
+            <div id="home-shelves-box"></div>
           </section>
 
           <!-- VIEW 2: PLAYLIST / ALBUM / ARTIST DETAIL -->
@@ -2902,6 +2897,7 @@
     </div>
   </div>
 
+  <!--__PARTY_BOOT_INJECT__-->
   <script>
     const FALLBACK_COVER = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' fill='%2322252a'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%23686d76' font-size='38'%3E♪%3C/text%3E%3C/svg%3E";
     const PLAY_PATH = '<path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288V1.713z"/>';
@@ -2931,10 +2927,12 @@
       rightOpen: true,
     };
 
-    document.getElementById('pf-cover').src = FALLBACK_COVER;
-    document.getElementById('side-np-cover').src = FALLBACK_COVER;
-    document.getElementById('mob-mini-cover').src = FALLBACK_COVER;
-    document.getElementById('mob-np-art').src = FALLBACK_COVER;
+    if (!(window.__PARTY_BOOT__ && window.__PARTY_BOOT__.snapshot && window.__PARTY_BOOT__.snapshot.status && window.__PARTY_BOOT__.snapshot.status.track && window.__PARTY_BOOT__.snapshot.status.track.album_cover_url)) {
+      document.getElementById('pf-cover').src = FALLBACK_COVER;
+      document.getElementById('side-np-cover').src = FALLBACK_COVER;
+      document.getElementById('mob-mini-cover').src = FALLBACK_COVER;
+      document.getElementById('mob-np-art').src = FALLBACK_COVER;
+    }
     document.body.dataset.stageView = 'home';
     document.body.dataset.mobPane = 'home';
 
@@ -3028,10 +3026,37 @@
     let dragSrcIndex = null;
 
     function applySnapshot(snap) {
+      if (!snap) return;
       state.status = snap.status;
       state.auth = snap.auth;
       state.soloist = snap.soloist || {};
       state.bridge = snap.bridge || {};
+      const curTr = state.status && state.status.track;
+      if (curTr && curTr.uri && curTr.name && curTr.name !== '加载中...') {
+        trackMetaCache.set(curTr.uri, {
+          uri: curTr.uri,
+          name: curTr.name,
+          artist_names: curTr.artist_names || [],
+          album_name: curTr.album_name || '',
+          album_cover_url: curTr.album_cover_url || '',
+          duration: curTr.duration || 0,
+        });
+      }
+      if (snap.queue && Array.isArray(snap.queue.next_tracks)) {
+        for (let i = 0; i < snap.queue.next_tracks.length; i++) {
+          const qt = snap.queue.next_tracks[i] && snap.queue.next_tracks[i].track;
+          if (qt && qt.uri && qt.name && qt.name !== '加载中...') {
+            trackMetaCache.set(qt.uri, {
+              uri: qt.uri,
+              name: qt.name,
+              artist_names: qt.artist_names || [],
+              album_name: qt.album_name || '',
+              album_cover_url: qt.album_cover_url || '',
+              duration: qt.duration || 0,
+            });
+          }
+        }
+      }
       renderHeaderAndAuth();
       renderNowPlaying();
       if (snap.queue) {
@@ -3270,11 +3295,13 @@
 
       document.getElementById('pf-title').textContent = title;
       document.getElementById('pf-artist').textContent = artists;
-      document.getElementById('pf-cover').src = cover;
+      const pfCovEl = document.getElementById('pf-cover');
+      if (pfCovEl.getAttribute('src') !== cover) pfCovEl.src = cover;
 
       document.getElementById('side-np-title').textContent = title;
       document.getElementById('side-np-artist').textContent = artists + (tr.album_name ? ` · ${tr.album_name}` : '');
-      document.getElementById('side-np-cover').src = cover;
+      const sideCovEl = document.getElementById('side-np-cover');
+      if (sideCovEl.getAttribute('src') !== cover) sideCovEl.src = cover;
 
       document.getElementById('np-stage-title').textContent = title;
       document.getElementById('np-stage-artist').textContent = artists + (tr.album_name ? ` · ${tr.album_name}` : '');
@@ -3675,10 +3702,62 @@
       }
     }
 
-    /* ============ OFFICIAL SPOTIFY HOME FEED (PURE MUSIC DEFAULT) ============ */
+    /* ============ OFFICIAL SPOTIFY HOME FEED (PURE MUSIC DEFAULT + 0MS SSR HYDRATION) ============ */
+    const homeFacetMemCache = new Map();
+
+    function renderHomeFeedData(data, facet = 'music-chip') {
+      facet = facet === 'podcasts-chip' ? 'podcasts-chip' : 'music-chip';
+      state.homeFacet = facet;
+      const shortsBox = document.getElementById('home-shorts-box');
+      const shelvesBox = document.getElementById('home-shelves-box');
+
+      // Render Chips (only 音乐 & 播客, no 全部)
+      const rawChips = (data && Array.isArray(data.chips)) ? data.chips.filter(c => c && c.id) : [];
+      const chips = rawChips.length ? rawChips : [
+        { id: 'music-chip', label: '音乐' },
+        { id: 'podcasts-chip', label: '播客' },
+      ];
+      document.getElementById('home-chips').innerHTML = chips.map(c => `
+        <button class="chip ${c.id === facet ? 'active' : ''}" onclick="selectHomeFacet('${esc(c.id)}')">
+          ${esc(c.label)}
+        </button>
+      `).join('');
+
+      if (!data || !data.authenticated) {
+        window._bootHomeFetched = false;
+        shortsBox.innerHTML = '';
+        shelvesBox.innerHTML = '<div class="empty-state">绑定 Spotify 主账号后，这里将自动呈现你的官方每日推荐、每周新发现与个性化电台</div>';
+        return false;
+      }
+      window._bootHomeFetched = true;
+
+      // Render Top 8 Shortcuts Grid (above the fold -> eager decode)
+      const shorts = data.shortcuts || [];
+      if (shorts.length && shorts[0].color) setStageTint(shorts[0].color);
+      shortsBox.innerHTML = shorts.length ? `
+        <div class="shorts-grid">
+          ${shorts.map((it, idx) => renderShortcutCard(it, idx)).join('')}
+        </div>
+      ` : '';
+
+      // Render Algorithmic Carousels
+      const sections = data.sections || [];
+      if (!sections.length) {
+        shelvesBox.innerHTML = '<div class="empty-state">暂无推荐内容，点击右上角「换一批」重试</div>';
+        return true;
+      }
+      shelvesBox.innerHTML = sections.map((sec, idx) => renderHomeShelf(sec, idx)).join('');
+      return true;
+    }
+
     function selectHomeFacet(facet) {
       const normalized = facet === 'podcasts-chip' ? 'podcasts-chip' : 'music-chip';
       state.homeFacet = normalized;
+      const hit = homeFacetMemCache.get(normalized);
+      if (hit && hit.data && (Date.now() - hit.ts) < 300000) {
+        renderHomeFeedData(hit.data, normalized);
+        return;
+      }
       loadHomeFeed(normalized, false);
     }
 
@@ -3688,13 +3767,19 @@
     async function loadHomeFeed(facet = 'music-chip', forceRefresh = false) {
       facet = facet === 'podcasts-chip' ? 'podcasts-chip' : 'music-chip';
       state.homeFacet = facet;
+      if (!forceRefresh) {
+        const hit = homeFacetMemCache.get(facet);
+        if (hit && hit.data && (Date.now() - hit.ts) < 300000) {
+          renderHomeFeedData(hit.data, facet);
+          return;
+        }
+      }
       const fKey = `${facet}|${forceRefresh ? '1' : '0'}`;
       if (_homeInFlightPromise && _homeInFlightKey === fKey) {
         return _homeInFlightPromise;
       }
       _homeInFlightKey = fKey;
       _homeInFlightPromise = (async () => {
-        const shortsBox = document.getElementById('home-shorts-box');
         const shelvesBox = document.getElementById('home-shelves-box');
         if (forceRefresh) toast('↻ 正在同步 Spotify 最新推荐...');
         else if (!shelvesBox.children.length) {
@@ -3706,43 +3791,10 @@
           qs.set('facet', facet);
           if (forceRefresh) qs.set('refresh', '1');
           const data = await api('/api/home' + (qs.toString() ? `?${qs}` : ''));
-
-          // Render Chips (only 音乐 & 播客, no 全部)
-          const rawChips = (data && Array.isArray(data.chips)) ? data.chips.filter(c => c && c.id) : [];
-          const chips = rawChips.length ? rawChips : [
-            { id: 'music-chip', label: '音乐' },
-            { id: 'podcasts-chip', label: '播客' },
-          ];
-          document.getElementById('home-chips').innerHTML = chips.map(c => `
-            <button class="chip ${c.id === facet ? 'active' : ''}" onclick="selectHomeFacet('${esc(c.id)}')">
-              ${esc(c.label)}
-            </button>
-          `).join('');
-
-          if (!data || !data.authenticated) {
-            window._bootHomeFetched = false;
-            shortsBox.innerHTML = '';
-            shelvesBox.innerHTML = '<div class="empty-state">绑定 Spotify 主账号后，这里将自动呈现你的官方每日推荐、每周新发现与个性化电台</div>';
-            return;
+          if (data && data.authenticated) {
+            homeFacetMemCache.set(facet, { ts: Date.now(), data });
           }
-          window._bootHomeFetched = true;
-
-          // Render Top 8 Shortcuts Grid
-          const shorts = data.shortcuts || [];
-          if (shorts.length && shorts[0].color) setStageTint(shorts[0].color);
-          shortsBox.innerHTML = shorts.length ? `
-            <div class="shorts-grid">
-              ${shorts.map(it => renderShortcutCard(it)).join('')}
-            </div>
-          ` : '';
-
-          // Render Algorithmic Carousels
-          const sections = data.sections || [];
-          if (!sections.length) {
-            shelvesBox.innerHTML = '<div class="empty-state">暂无推荐内容，点击右上角「换一批」重试</div>';
-            return;
-          }
-          shelvesBox.innerHTML = sections.map((sec, idx) => renderHomeShelf(sec, idx)).join('');
+          renderHomeFeedData(data, facet);
         } catch (e) {
           window._bootHomeFetched = false;
           shelvesBox.innerHTML = `<div class="empty-state">读取推荐流暂不可用（${esc(e.message)}），可直接在顶部搜索点歌</div>`;
@@ -3758,15 +3810,16 @@
       }
     }
 
-    function renderShortcutCard(it) {
+    function renderShortcutCard(it, idx = 0) {
       const clickAction = it.playable_direct
         ? `playUri('${esc(it.uri)}')`
         : `openContext('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', '${esc(it.color || '')}')`;
+      const prioAttr = idx < 8 ? 'fetchpriority="high" decoding="async"' : 'decoding="async"';
       return `
         <div class="short-card"
              onmouseenter="setStageTint('${esc(it.color || '')}')"
              onclick="${clickAction}">
-          <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" loading="lazy" alt="" />
+          <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" ${prioAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
           <div class="short-title">${esc(it.name)}</div>
           <button class="hover-play-fab" onclick="event.stopPropagation(); playUri('${esc(it.uri)}')" title="立即播放 ${esc(it.name)}">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
@@ -3785,6 +3838,8 @@
       }
       const trackId = `shelf-track-${idx}`;
       const moreBtnId = `shelf-more-${idx}`;
+      const isAboveFoldShelf = (typeof idx === 'number' && idx < 2) || idx === 'srch-ar';
+      const isTopShelf = idx === 0;
       return `
         <div class="shelf">
           <div class="shelf-header">
@@ -3799,19 +3854,22 @@
             </div>
           </div>
           <div id="${trackId}" class="shelf-track">
-            ${(sec.items || []).map(it => renderSpotifyCard(it)).join('')}
+            ${(sec.items || []).map((it, cIdx) => renderSpotifyCard(it, isAboveFoldShelf && cIdx < 8, isTopShelf && cIdx < 7)).join('')}
           </div>
         </div>`;
     }
 
-    function renderSpotifyCard(it) {
+    function renderSpotifyCard(it, eager = false, highPrio = false) {
       const clickAction = it.playable_direct
         ? `playUri('${esc(it.uri)}')`
         : `openContext('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', '${esc(it.color || '')}')`;
+      const loadAttr = eager
+        ? (highPrio ? 'fetchpriority="high" decoding="async"' : 'decoding="async"')
+        : 'loading="lazy" decoding="async"';
       return `
         <div class="sp-card" onclick="${clickAction}">
           <div class="sp-cover-wrap">
-            <img class="sp-cover ${it.is_round ? 'round' : ''}" src="${esc(it.image_url || FALLBACK_COVER)}" loading="lazy" alt="" />
+            <img class="sp-cover ${it.is_round ? 'round' : ''}" src="${esc(it.image_url || FALLBACK_COVER)}" ${loadAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
             <button class="card-play-fab" onclick="event.stopPropagation(); playUri('${esc(it.uri)}')" title="立即播放">
               <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
             </button>
@@ -4026,7 +4084,7 @@
           is_round: tab === 'artists',
         }));
         box.innerHTML = items.length
-          ? `<div class="shelf-track expanded-grid">${items.map(renderSpotifyCard).join('')}</div>`
+          ? `<div class="shelf-track expanded-grid">${items.map((it, i) => renderSpotifyCard(it, i < 12, false)).join('')}</div>`
           : '<div class="empty-state">未找到匹配结果</div>';
       }
     }
@@ -4709,6 +4767,7 @@
       const CLICK_SUPPRESS_MS = 450;
 
       let _queueItems = [];
+      let _lastRenderedQueueSig = '';
       let _suppressClickUntil = 0;
       let _lastHapticAt = 0;
 
@@ -4783,6 +4842,7 @@
           const preview = _queueItems.slice();
           const [moved] = preview.splice(fromIdx, 1);
           preview.unshift(moved);
+          _lastRenderedQueueSig = '';
           renderQueueRowsDOM(preview);
         }
 
@@ -4816,62 +4876,72 @@
           clearBtn.style.display = nextList.length ? 'inline-block' : 'none';
         }
 
-        if (!nextList.length) {
-          box.innerHTML =
-            '<div class="empty-state" style="padding:18px 8px;">暂无排队歌曲，点击任意歌曲旁的「+ 队列」即可添加并自由拖动排序</div>';
-        } else {
-          const enableDesktopHtml5Drag = isFineMouseDevice();
+        const slice45 = nextList.slice(0, 45);
+        const nextSig = slice45.map((entry) => {
+          const t = entry.track || {};
+          return `${entry.qid || ''}|${entry.uri || ''}|${entry.provider || ''}|${t.name || ''}|${t.album_cover_url || ''}`;
+        }).join('\n');
 
-          box.innerHTML = nextList.slice(0, 45).map((entry, idx) => {
-            const t = entry.track || {};
-            const qid = String(entry.qid || '');
-            const uri = String(entry.uri || t.uri || '');
-            const name = String(t.name || '未知曲目');
-            const artists = Array.isArray(t.artist_names) ? t.artist_names.join('、') : '';
-            const cover = String(t.album_cover_url || FALLBACK_COVER);
-            const isQueued = entry.provider === 'queue';
+        if (nextSig !== _lastRenderedQueueSig || !box.children.length) {
+          _lastRenderedQueueSig = nextSig;
+          if (!nextList.length) {
+            box.innerHTML =
+              '<div class="empty-state" style="padding:18px 8px;">暂无排队歌曲，点击任意歌曲旁的「+ 队列」即可添加并自由拖动排序</div>';
+          } else {
+            const enableDesktopHtml5Drag = isFineMouseDevice();
 
-            let badgeHtml = '';
-            if (idx === 0) {
-              badgeHtml = '<span class="queue-pill-tag next-up">下一首</span>';
-            } else if (isQueued) {
-              badgeHtml = '<span class="queue-pill-tag">队列</span>';
-            }
+            box.innerHTML = slice45.map((entry, idx) => {
+              const t = entry.track || {};
+              const qid = String(entry.qid || '');
+              const uri = String(entry.uri || t.uri || '');
+              const name = String(t.name || '未知曲目');
+              const artists = Array.isArray(t.artist_names) ? t.artist_names.join('、') : '';
+              const cover = String(t.album_cover_url || FALLBACK_COVER);
+              const isQueued = entry.provider === 'queue';
+              const qLoadAttr = idx < 10 ? 'decoding="async"' : 'loading="lazy" decoding="async"';
 
-            const desktopDndAttrs = enableDesktopHtml5Drag
-              ? `draggable="true"
-                 ondragstart="onQueueDragStart(event, ${idx})"
-                 ondragover="onQueueDragOver(event, ${idx})"
-                 ondragleave="onQueueDragLeave(event)"
-                 ondrop="onQueueDrop(event, ${idx})"
-                 ondragend="onQueueDragEnd(event)"`
-              : 'draggable="false"';
+              let badgeHtml = '';
+              if (idx === 0) {
+                badgeHtml = '<span class="queue-pill-tag next-up">下一首</span>';
+              } else if (isQueued) {
+                badgeHtml = '<span class="queue-pill-tag">队列</span>';
+              }
 
-            const pinBtnHtml = idx > 0
-              ? `<button type="button" class="q-act-btn pin" data-q-action="pin" data-idx="${idx}" title="置顶为下一首播放" aria-label="置顶为下一首">⤒</button>`
-              : '';
+              const desktopDndAttrs = enableDesktopHtml5Drag
+                ? `draggable="true"
+                   ondragstart="onQueueDragStart(event, ${idx})"
+                   ondragover="onQueueDragOver(event, ${idx})"
+                   ondragleave="onQueueDragLeave(event)"
+                   ondrop="onQueueDrop(event, ${idx})"
+                   ondragend="onQueueDragEnd(event)"`
+                : 'draggable="false"';
 
-            return `
-              <div class="mini-queue-row" ${desktopDndAttrs}
-                   data-q-row="1"
-                   data-idx="${idx}"
-                   data-qid="${esc(qid)}"
-                   data-uri="${esc(uri)}"
-                   data-name="${esc(name)}"
-                   title="点击跳到这首播放，按住左侧 ⠿ 拖动调整顺序">
-                <span class="q-drag-handle" data-q-handle="1" role="button" aria-label="按住上下拖动排序" title="按住上下拖动重排序">⠿</span>
-                <img class="mini-queue-cover" src="${esc(cover)}" loading="lazy" alt="" />
-                <div class="mini-queue-meta">
-                  <div class="mini-queue-name">${esc(name)}</div>
-                  <div class="mini-queue-sub">${esc(artists)}</div>
-                </div>
-                ${badgeHtml}
-                <div class="q-row-actions" data-q-actions="1">
-                  ${pinBtnHtml}
-                  <button type="button" class="q-act-btn del" data-q-action="remove" data-idx="${idx}" title="从播放队列移除" aria-label="从队列移除">✕</button>
-                </div>
-              </div>`;
-          }).join('');
+              const pinBtnHtml = idx > 0
+                ? `<button type="button" class="q-act-btn pin" data-q-action="pin" data-idx="${idx}" title="置顶为下一首播放" aria-label="置顶为下一首">⤒</button>`
+                : '';
+
+              return `
+                <div class="mini-queue-row" ${desktopDndAttrs}
+                     data-q-row="1"
+                     data-idx="${idx}"
+                     data-qid="${esc(qid)}"
+                     data-uri="${esc(uri)}"
+                     data-name="${esc(name)}"
+                     title="点击跳到这首播放，按住左侧 ⠿ 拖动调整顺序">
+                  <span class="q-drag-handle" data-q-handle="1" role="button" aria-label="按住上下拖动排序" title="按住上下拖动重排序">⠿</span>
+                  <img class="mini-queue-cover" src="${esc(cover)}" ${qLoadAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
+                  <div class="mini-queue-meta">
+                    <div class="mini-queue-name">${esc(name)}</div>
+                    <div class="mini-queue-sub">${esc(artists)}</div>
+                  </div>
+                  ${badgeHtml}
+                  <div class="q-row-actions" data-q-actions="1">
+                    ${pinBtnHtml}
+                    <button type="button" class="q-act-btn del" data-q-action="remove" data-idx="${idx}" title="从播放队列移除" aria-label="从队列移除">✕</button>
+                  </div>
+                </div>`;
+            }).join('');
+          }
         }
 
         if (!opts || !opts.skipEvent) {
@@ -5100,6 +5170,7 @@
             const optimistic = _queueItems.slice();
             const [item] = optimistic.splice(fromIdx, 1);
             optimistic.splice(toIdx, 0, item);
+            _lastRenderedQueueSig = '';
             renderQueueRowsDOM(optimistic);
           }
 
@@ -6274,8 +6345,66 @@
       };
     })();
 
-    loadHomeFeed('music-chip', false);
+    /* ============ ZERO-WATERFALL INSTANT FIRST-FRAME BOOTSTRAP + /img/* SW CACHE ============ */
+    (function hydrateInstantBoot() {
+      let boot = window.__PARTY_BOOT__ || null;
+      if (!boot || (!boot.home && !boot.snapshot)) {
+        try {
+          const raw = sessionStorage.getItem('party_boot_cache_v1');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && (Date.now() - (parsed.savedAt || 0)) < 600000) {
+              boot = parsed;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (boot) {
+        const tr = boot.snapshot && boot.snapshot.status && boot.snapshot.status.track;
+        if (tr && tr.uri && boot.lyrics && boot.lyrics.available) {
+          const tName = String(tr.name || '').trim();
+          const tArtist = Array.isArray(tr.artist_names) ? tr.artist_names.join(', ') : '';
+          if (tName && tName !== '加载中...' && tName !== '未知曲目') {
+            lyricsClientCache.set(`${tr.uri}|${tName}|${tArtist}`, boot.lyrics);
+          }
+        }
+
+        if (boot.home && boot.home.authenticated) {
+          homeFacetMemCache.set('music-chip', { ts: Date.now(), data: boot.home });
+          renderHomeFeedData(boot.home, 'music-chip');
+          const bootUser = boot.snapshot && boot.snapshot.status && boot.snapshot.status.username;
+          if (bootUser) state.homeLoadedForUser = bootUser;
+        }
+
+        if (boot.snapshot) {
+          applySnapshot(boot.snapshot);
+        }
+
+        if (window.__PARTY_BOOT__) {
+          try {
+            sessionStorage.setItem('party_boot_cache_v1', JSON.stringify({
+              savedAt: Date.now(),
+              snapshot: boot.snapshot,
+              home: boot.home,
+              lyrics: boot.lyrics,
+            }));
+          } catch (_) {}
+        }
+      }
+
+      if (!window._bootHomeFetched) {
+        loadHomeFeed('music-chip', false);
+      }
+    })();
+
     connectWS();
+
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+      }, { once: true });
+    }
   </script>
 </body>
 </html>

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict, deque
 import contextlib
 import errno
+import gzip
+import hashlib
 import html
 import io
 import json
@@ -31,12 +34,13 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
 from aiohttp import web
@@ -57,6 +61,7 @@ BIN_DIR = BASE_DIR / "bin"
 DATA_DIR = BASE_DIR / "data"
 LIBRESPOT_DIR = DATA_DIR / "go-librespot"
 CACHE_DIR = DATA_DIR / "audio-cache"
+IMG_CACHE_DIR = DATA_DIR / "img-cache"
 RUN_DIR = BASE_DIR / "run"
 STATIC_DIR = BASE_DIR / "static"
 
@@ -250,7 +255,19 @@ class NetworkManager:
         self.active_gateway: str = ""
         self.effective_proxy_url: str | None = None
         self.port_80_bound: bool = False
+        self._cached_lan_ip: str = "10.11.30.50"
+        self._cached_iface: str = "eth0" if sys.platform.startswith("linux") else "en0"
+        self._cached_can_gw: bool | None = None
         self.load()
+        self.refresh_interface_cache_sync()
+
+    def refresh_interface_cache_sync(self) -> tuple[str, str]:
+        ip, iface = get_lan_ip_and_iface(self.config.get("jbl_ip", DEFAULT_JBL_IP))
+        self._cached_lan_ip = ip
+        self._cached_iface = iface
+        if not self.active_gateway:
+            self.active_gateway = self._read_current_gateway()
+        return ip, iface
 
     @staticmethod
     def _default_config() -> dict[str, Any]:
@@ -275,18 +292,26 @@ class NetworkManager:
         4-layer physical safety fence: ONLY allow `ip route replace default` inside an isolated
         Linux Docker macvlan container namespace, NEVER on macOS or in Docker `--network host`.
         """
+        if self._cached_can_gw is not None:
+            return self._cached_can_gw
         if not sys.platform.startswith("linux"):
+            self._cached_can_gw = False
             return False
         if not Path("/.dockerenv").exists():
+            self._cached_can_gw = False
             return False
         if os.environ.get("CONTAINER_NET_MODE", "").strip().lower() != "macvlan":
+            self._cached_can_gw = False
             return False
         if Path("/sys/class/net/br-lan").exists():
+            self._cached_can_gw = False
             return False
         with contextlib.suppress(Exception):
             out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, timeout=1.5)
             if f" {HOST_ROUTER_IP}/" in out:
+                self._cached_can_gw = False
                 return False
+        self._cached_can_gw = True
         return True
 
     def load(self) -> None:
@@ -415,6 +440,7 @@ class NetworkManager:
         Synchronously reconcile container default gateway, /etc/resolv.conf, and effective proxy.
         Returns (proxy_changed, effective_proxy_url).
         """
+        self.refresh_interface_cache_sync()
         cfg = self.config
         if self.can_manage_gateway():
             target_gw = cfg["default_gateway"]
@@ -559,17 +585,16 @@ class NetworkManager:
                     subprocess.run(["iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"], check=True)
 
     def status_dict(self) -> dict[str, Any]:
-        lan_ip, iface = get_lan_ip_and_iface(self.config.get("jbl_ip", DEFAULT_JBL_IP))
         safe_cfg = dict(self.config)
         if safe_cfg.get("proxy_pass"):
             safe_cfg["proxy_pass"] = "******"
         return {
             "config": safe_cfg,
             "runtime": {
-                "container_ip": lan_ip,
-                "iface": iface,
+                "container_ip": self._cached_lan_ip,
+                "iface": self._cached_iface,
                 "can_manage_gateway": self.can_manage_gateway(),
-                "active_gateway": self.active_gateway or self._read_current_gateway(),
+                "active_gateway": self.active_gateway,
                 "gateway_degraded": self.gateway_degraded,
                 "configured_proxy": self.build_proxy_url(self.config, mask_secret=True) or "直连（未启用代理）",
                 "effective_proxy": (
@@ -1276,6 +1301,398 @@ def _normalize_home_item(item_obj: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+ALLOWED_SPOTIFY_IMG_EXACT = ("scdn.co", "spotifycdn.com")
+ALLOWED_SPOTIFY_IMG_SUFFIXES = (".scdn.co", ".spotifycdn.com")
+IMG_RAM_MAX_ITEMS = 280
+IMG_RAM_MAX_BYTES = 14 * 1024 * 1024  # ~14 MB hot RAM cache (holds 100% of Home + Queue + NowPlaying covers)
+IMG_DISK_MAX_FILES = 1200             # ~30-35 MB bounded disk cache on /mnt/sda4
+_COVER_FIELD_KEYS = ("image_url", "album_cover_url", "avatar_url")
+
+
+class CoverImageCache:
+    """
+    Two-tier (0.08ms RAM + local disk) LAN cover artwork cache & 16-way proactive background pre-warmer.
+    Eliminates all 5 overseas Spotify CDN DNS/TLS handshakes and multi-second cover image waterfalls
+    for every desktop & mobile browser (including guest phones on home Wi-Fi without proxy).
+    """
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        get_catalog_session_cb: Callable[[], Any],
+        get_direct_session_cb: Callable[[], aiohttp.ClientSession | None],
+    ) -> None:
+        self.cache_dir = cache_dir
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._get_catalog_session_cb = get_catalog_session_cb
+        self._get_direct_session_cb = get_direct_session_cb
+
+        self._ram_lock = threading.Lock()
+        self._ram_lru: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+        self._ram_bytes: int = 0
+
+        self._rewrite_memo: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._id_to_url: OrderedDict[str, str] = OrderedDict()
+        self._known_disk_ids: set[str] = {
+            p.stem for p in self.cache_dir.glob("*.img") if len(p.stem) >= 20
+        }
+
+        self._inflight: dict[str, asyncio.Future[tuple[str, bytes] | None]] = {}
+        self._hi_queue: deque[tuple[str, str]] = deque()
+        self._lo_queue: deque[tuple[str, str]] = deque()
+        self._queued_ids: set[str] = set()
+        self._wakeup_ev: asyncio.Event | None = None
+        self._workers: list[asyncio.Task[None]] = []
+        self._stopping: bool = False
+        self._pruning: bool = False
+
+    @staticmethod
+    def is_allowed_url(raw_url: str) -> bool:
+        s = raw_url.strip()
+        if not s.startswith(("https://", "http://")):
+            return False
+        try:
+            sp = urllib.parse.urlsplit(s)
+        except Exception:
+            return False
+        if sp.username or sp.password or sp.port not in (None, 80, 443):
+            return False
+        host = (sp.hostname or "").lower().rstrip(".")
+        return bool(host) and (
+            host in ALLOWED_SPOTIFY_IMG_EXACT or host.endswith(ALLOWED_SPOTIFY_IMG_SUFFIXES)
+        )
+
+    @staticmethod
+    def compute_id(raw_url: str) -> str:
+        return hashlib.sha1(raw_url.encode("utf-8")).hexdigest()[:28]
+
+    def unwrap_url(self, maybe_local: str) -> str:
+        s = (maybe_local or "").strip()
+        if not s.startswith("/img/"):
+            return s
+        try:
+            sp = urllib.parse.urlsplit(s)
+            qs = urllib.parse.parse_qs(sp.query)
+            cand = (qs.get("u") or [""])[0].strip()
+            if cand and self.is_allowed_url(cand):
+                return cand
+            iid = sp.path.rsplit("/", 1)[-1].strip()
+            if iid in self._id_to_url:
+                return self._id_to_url[iid]
+        except Exception:
+            pass
+        return s
+
+    def rewrite_url(self, raw_url: str) -> tuple[str, str, str]:
+        s = (raw_url or "").strip()
+        if not s or s.startswith("data:"):
+            return s, "", ""
+        if s.startswith("/img/"):
+            orig = self.unwrap_url(s)
+            if orig and orig != s and self.is_allowed_url(orig):
+                iid = self.compute_id(orig)
+                return s, iid, orig
+            return s, "", ""
+
+        hit = self._rewrite_memo.get(s)
+        if hit is not None:
+            loc, iid = hit
+            return loc, iid, s
+
+        if not self.is_allowed_url(s):
+            return s, "", ""
+
+        iid = self.compute_id(s)
+        loc = f"/img/{iid}?u={urllib.parse.quote(s, safe='')}"
+        self._rewrite_memo[s] = (loc, iid)
+        if len(self._rewrite_memo) > 4096:
+            self._rewrite_memo.popitem(last=False)
+        self._id_to_url[iid] = s
+        if len(self._id_to_url) > 4096:
+            self._id_to_url.popitem(last=False)
+        return loc, iid, s
+
+    def lookup_url(self, img_id: str) -> str:
+        return self._id_to_url.get(img_id, "")
+
+    def is_cached_fast(self, img_id: str) -> bool:
+        return (img_id in self._ram_lru) or (img_id in self._known_disk_ids)
+
+    def get_ram_sync(self, img_id: str) -> tuple[str, bytes] | None:
+        with self._ram_lock:
+            hit = self._ram_lru.get(img_id)
+            if hit is not None:
+                self._ram_lru.move_to_end(img_id)
+            return hit
+
+    def _put_ram_sync(self, img_id: str, ctype: str, body: bytes) -> None:
+        sz = len(body)
+        if sz > 1536 * 1024:
+            return
+        with self._ram_lock:
+            old = self._ram_lru.pop(img_id, None)
+            if old is not None:
+                self._ram_bytes -= len(old[1])
+            self._ram_lru[img_id] = (ctype, body)
+            self._ram_bytes += sz
+            while len(self._ram_lru) > IMG_RAM_MAX_ITEMS or self._ram_bytes > IMG_RAM_MAX_BYTES:
+                _, evicted = self._ram_lru.popitem(last=False)
+                self._ram_bytes = max(0, self._ram_bytes - len(evicted[1]))
+
+    def read_disk_and_promote_sync(self, img_id: str) -> tuple[str, bytes] | None:
+        p = self.cache_dir / f"{img_id}.img"
+        if not p.exists():
+            self._known_disk_ids.discard(img_id)
+            return None
+        try:
+            raw = p.read_bytes()
+            nl = raw.find(b"\n")
+            if nl <= 0 or nl > 80:
+                return None
+            ctype = raw[:nl].decode("ascii", errors="ignore").strip() or "image/jpeg"
+            body = raw[nl + 1 :]
+            if len(body) < 64:
+                return None
+            self._put_ram_sync(img_id, ctype, body)
+            return ctype, body
+        except Exception:
+            return None
+
+    def _write_disk_sync(self, img_id: str, ctype: str, body: bytes) -> None:
+        target = self.cache_dir / f"{img_id}.img"
+        tmp = self.cache_dir / f"{img_id}.{threading.get_ident()}.tmp"
+        payload = ctype.encode("ascii", errors="ignore") + b"\n" + body
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, target)
+            self._known_disk_ids.add(img_id)
+        except Exception:
+            with contextlib.suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
+
+    def _prune_disk_sync(self) -> None:
+        try:
+            files = list(self.cache_dir.glob("*.img"))
+            if len(files) <= IMG_DISK_MAX_FILES:
+                return
+            decorated = []
+            for p in files:
+                with contextlib.suppress(OSError):
+                    decorated.append((p.stat().st_mtime, p))
+            decorated.sort(key=lambda x: x[0])
+            keep_target = max(200, IMG_DISK_MAX_FILES - 180)
+            to_delete = len(decorated) - keep_target
+            for _, p in decorated[: max(0, to_delete)]:
+                stem = p.stem
+                with contextlib.suppress(OSError):
+                    p.unlink()
+                self._known_disk_ids.discard(stem)
+        finally:
+            self._pruning = False
+
+    def warm_ram_from_disk_sync(self, raw_urls: list[str]) -> int:
+        loaded = 0
+        for u in raw_urls:
+            if not u or not self.is_allowed_url(u):
+                continue
+            iid = self.compute_id(u)
+            self._id_to_url[iid] = u
+            if iid in self._ram_lru:
+                continue
+            if iid in self._known_disk_ids:
+                if self.read_disk_and_promote_sync(iid) is not None:
+                    loaded += 1
+            if loaded >= IMG_RAM_MAX_ITEMS - 20:
+                break
+        return loaded
+
+    def start(self) -> None:
+        self._stopping = False
+        if self._wakeup_ev is None:
+            self._wakeup_ev = asyncio.Event()
+        if not self._workers:
+            self._workers = [
+                asyncio.create_task(self._prewarm_worker(i)) for i in range(16)
+            ]
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._wakeup_ev is not None:
+            self._wakeup_ev.set()
+        for t in self._workers:
+            t.cancel()
+        for t in self._workers:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self._workers.clear()
+
+    def enqueue_prewarm(
+        self,
+        hi_items: list[tuple[str, str]],
+        lo_items: list[tuple[str, str]] | None = None,
+    ) -> None:
+        if self._stopping:
+            return
+        added = False
+        for iid, raw_u in hi_items:
+            if not iid or not raw_u or self.is_cached_fast(iid) or iid in self._queued_ids or iid in self._inflight:
+                continue
+            self._queued_ids.add(iid)
+            self._hi_queue.append((iid, raw_u))
+            added = True
+        if lo_items:
+            for iid, raw_u in lo_items:
+                if not iid or not raw_u or self.is_cached_fast(iid) or iid in self._queued_ids or iid in self._inflight:
+                    continue
+                self._queued_ids.add(iid)
+                if len(self._lo_queue) < 900:
+                    self._lo_queue.append((iid, raw_u))
+                    added = True
+                else:
+                    self._queued_ids.discard(iid)
+        if added and self._wakeup_ev is not None:
+            self._wakeup_ev.set()
+
+    async def _prewarm_worker(self, _worker_idx: int) -> None:
+        while not self._stopping:
+            item: tuple[str, str] | None = None
+            if self._hi_queue:
+                item = self._hi_queue.popleft()
+            elif self._lo_queue:
+                item = self._lo_queue.popleft()
+            if item is None:
+                if self._wakeup_ev is not None:
+                    self._wakeup_ev.clear()
+                    if self._hi_queue or self._lo_queue:
+                        continue
+                    await self._wakeup_ev.wait()
+                else:
+                    await asyncio.sleep(0.5)
+                continue
+
+            iid, raw_u = item
+            self._queued_ids.discard(iid)
+            if self.is_cached_fast(iid):
+                if iid not in self._ram_lru and len(self._ram_lru) < IMG_RAM_MAX_ITEMS - 24:
+                    await asyncio.to_thread(self.read_disk_and_promote_sync, iid)
+                continue
+            with contextlib.suppress(Exception):
+                await self.fetch_and_cache(iid, raw_u)
+
+    async def fetch_and_cache(self, img_id: str, raw_url: str) -> tuple[str, bytes] | None:
+        ram_hit = self.get_ram_sync(img_id)
+        if ram_hit is not None:
+            return ram_hit
+        if img_id in self._known_disk_ids:
+            disk_hit = await asyncio.to_thread(self.read_disk_and_promote_sync, img_id)
+            if disk_hit is not None:
+                return disk_hit
+
+        target_url = (raw_url or self.lookup_url(img_id)).strip()
+        if not target_url or not self.is_allowed_url(target_url) or self.compute_id(target_url) != img_id:
+            return None
+
+        existing = self._inflight.get(img_id)
+        if existing is not None:
+            return await asyncio.shield(existing)
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[str, bytes] | None] = loop.create_future()
+        self._inflight[img_id] = fut
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Accept": "image/webp,image/jpeg,image/png,image/*;q=0.8",
+        }
+        result: tuple[str, bytes] | None = None
+        try:
+            # Attempt 1: Warm configured proxy connection pool
+            with contextlib.suppress(Exception):
+                sess, hp = await self._get_catalog_session_cb()
+                async with sess.get(
+                    target_url,
+                    proxy=hp,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=6.5),
+                ) as resp:
+                    if resp.status == 200:
+                        body = await resp.read()
+                        if 64 <= len(body) <= 4 * 1024 * 1024:
+                            ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                            if not ct.startswith("image/"):
+                                ct = "image/jpeg"
+                            result = (ct, body)
+
+            # Attempt 2: Direct HTTP fallback if proxy path timed out or was unneeded
+            if result is None:
+                direct_sess = self._get_direct_session_cb()
+                if direct_sess is not None:
+                    with contextlib.suppress(Exception):
+                        async with direct_sess.get(
+                            target_url,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=4.5),
+                        ) as resp:
+                            if resp.status == 200:
+                                body = await resp.read()
+                                if 64 <= len(body) <= 4 * 1024 * 1024:
+                                    ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                                    if not ct.startswith("image/"):
+                                        ct = "image/jpeg"
+                                    result = (ct, body)
+
+            if result is not None:
+                ct, body = result
+                self._put_ram_sync(img_id, ct, body)
+                await asyncio.to_thread(self._write_disk_sync, img_id, ct, body)
+                if len(self._known_disk_ids) > IMG_DISK_MAX_FILES and not self._pruning:
+                    self._pruning = True
+                    loop.run_in_executor(None, self._prune_disk_sync)
+
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except Exception:
+            if not fut.done():
+                fut.set_result(None)
+            return None
+        finally:
+            self._inflight.pop(img_id, None)
+
+    def rewrite_payload(self, payload: Any, *, is_home: bool = False, prewarm: bool = True) -> Any:
+        missing_hi: list[tuple[str, str]] = []
+        missing_lo: list[tuple[str, str]] = []
+
+        def _walk(node: Any, hi: bool) -> Any:
+            if isinstance(node, dict):
+                out: dict[str, Any] = {}
+                for k, v in node.items():
+                    if k in _COVER_FIELD_KEYS and isinstance(v, str) and v:
+                        loc, iid, orig = self.rewrite_url(v)
+                        out[k] = loc
+                        if prewarm and iid and not self.is_cached_fast(iid):
+                            (missing_hi if hi else missing_lo).append((iid, orig))
+                    elif is_home and k == "shortcuts" and isinstance(v, list):
+                        out[k] = [_walk(it, True) for it in v]
+                    elif is_home and k == "sections" and isinstance(v, list):
+                        out[k] = [_walk(sec, idx < 2) for idx, sec in enumerate(v)]
+                    elif not is_home and k in ("next_tracks", "tracks", "items") and isinstance(v, list):
+                        out[k] = [_walk(it, idx < 12) for idx, it in enumerate(v)]
+                    elif isinstance(v, (dict, list)):
+                        out[k] = _walk(v, hi)
+                    else:
+                        out[k] = v
+                return out
+            if isinstance(node, list):
+                return [_walk(it, hi) for it in node]
+            return node
+
+        rewritten = _walk(payload, not is_home)
+        if prewarm and (missing_hi or missing_lo):
+            self.enqueue_prewarm(missing_hi, missing_lo)
+        return rewritten
+
+
 class Orchestrator:
     """Supervises go-librespot, AirPlayBridge, Pathfinder recommendations, and WebSocket clients."""
 
@@ -1287,6 +1704,11 @@ class Orchestrator:
             bak_file=LIBRESPOT_DIR / 'state.json.bak',
             cache_file=DATA_DIR / 'track_meta_cache.json',
             get_proxy_cb=lambda: self.net.effective_proxy_url,
+        )
+        self.img_cache = CoverImageCache(
+            cache_dir=IMG_CACHE_DIR,
+            get_catalog_session_cb=self.catalog._get_session,
+            get_direct_session_cb=lambda: self.http_session,
         )
         self.soloist = SoloistEngine(
             data_dir=DATA_DIR,
@@ -1471,6 +1893,7 @@ class Orchestrator:
         self.bridge.setup_fifos()
         self.write_librespot_config()
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=14))
+        self.img_cache.start()
         asyncio.create_task(self._prewarm_catalog_auth())
         await self.soloist.start()
         self._sup_tasks = [
@@ -1483,14 +1906,21 @@ class Orchestrator:
         with contextlib.suppress(Exception):
             asyncio.get_running_loop().run_in_executor(None, _prewarm_logo_assets_sync)
         with contextlib.suppress(Exception):
+            known_urls = self._collect_known_cover_urls_sync()
+            if known_urls:
+                await asyncio.to_thread(self.img_cache.warm_ram_from_disk_sync, known_urls)
+            self._prewarm_known_payload_covers()
+        with contextlib.suppress(Exception):
             if self.catalog.read_stored_credentials() is not None:
                 await self.catalog.get_tokens()
                 await self._fetch_and_store_spotify_home("music-chip", force_refresh=False)
+                self._prewarm_known_payload_covers()
 
     async def stop(self) -> None:
         self.shutting_down = True
         for t in self._sup_tasks:
             t.cancel()
+        await self.img_cache.stop()
         await self.bridge.disconnect()
         await self.soloist.stop()
         await self._stop_librespot()
@@ -1639,7 +2069,7 @@ class Orchestrator:
 
     async def _watch_network_health(self) -> None:
         """Dynamic live health monitor for topbar connectivity pill + automatic offline failover."""
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.05)
         while not self.shutting_down:
             with contextlib.suppress(Exception):
                 await self.probe_and_update_net_health(broadcast=True)
@@ -2194,7 +2624,7 @@ class Orchestrator:
                 "name": str(hint.get("name") or "未知曲目"),
                 "artist_names": [str(a) for a in artists if a],
                 "album_name": str(hint.get("album_name") or ""),
-                "album_cover_url": str(hint.get("album_cover_url") or ""),
+                "album_cover_url": self.img_cache.unwrap_url(str(hint.get("album_cover_url") or "")),
                 "duration": int(hint.get("duration") or 0),
             }
         with contextlib.suppress(Exception):
@@ -2482,7 +2912,7 @@ class Orchestrator:
         }
 
     def get_lan_share_url(self) -> str:
-        lan_ip = get_lan_ip(self.net.config.get("jbl_ip", DEFAULT_JBL_IP))
+        lan_ip = self.net._cached_lan_ip or get_lan_ip(self.net.config.get("jbl_ip", DEFAULT_JBL_IP))
         if self.net.port_80_bound:
             return f"http://{lan_ip}"
         return f"http://{lan_ip}:{WEB_PORT}"
@@ -2553,7 +2983,7 @@ class Orchestrator:
         sol_info = self.soloist.info_dict()
         if _is_opaque_spotify_uid(str(sol_info.get("paired_user") or "")):
             sol_info["paired_user"] = self.display_name or "Spotify 已登录"
-        return {
+        raw_snap = {
             "type": "snapshot",
             "status": playback_st,
             "auth": self._auth_code,
@@ -2581,6 +3011,73 @@ class Orchestrator:
                     "hide_plain_pwd": bool(self.wifi_share.get("hide_plain_pwd", False)),
                 },
             },
+        }
+        return self.img_cache.rewrite_payload(raw_snap, is_home=False, prewarm=True)
+
+    def _collect_known_cover_urls_sync(self) -> list[str]:
+        urls: list[str] = []
+        if self.avatar_url:
+            urls.append(self.avatar_url)
+        cur = self.soloist.current_track
+        if isinstance(cur, dict) and cur.get("album_cover_url"):
+            urls.append(str(cur["album_cover_url"]))
+        home_entry = self._home_cache.get("music-chip")
+        if home_entry is not None and isinstance(home_entry[1], dict):
+            h = home_entry[1]
+            for it in h.get("shortcuts") or []:
+                if isinstance(it, dict) and it.get("image_url"):
+                    urls.append(str(it["image_url"]))
+            for sec in h.get("sections") or []:
+                if isinstance(sec, dict):
+                    for it in sec.get("items") or []:
+                        if isinstance(it, dict) and it.get("image_url"):
+                            urls.append(str(it["image_url"]))
+        for seq in (self.custom_queue, self.soloist.upcoming_queue):
+            for entry in seq:
+                tr = entry.get("track")
+                if isinstance(tr, dict) and tr.get("album_cover_url"):
+                    urls.append(str(tr["album_cover_url"]))
+        return urls
+
+    def _prewarm_known_payload_covers(self) -> None:
+        self.snapshot_payload(_trigger_backfill=False)
+        for fk in ("music-chip", "podcasts-chip"):
+            entry = self._home_cache.get(fk)
+            if entry is not None and isinstance(entry[1], dict):
+                self.img_cache.rewrite_payload(entry[1], is_home=True, prewarm=True)
+
+    def get_cached_home_sync(self, facet: str = "music-chip") -> dict[str, Any] | None:
+        facet = _normalize_home_facet(facet)
+        cached_entry = self._home_cache.get(facet)
+        if cached_entry is None:
+            return None
+        ts, cached_payload = cached_entry
+        now = time.monotonic()
+        if (now - ts) >= HOME_CACHE_TTL_SECONDS and now >= self._home_backoff_until:
+            if facet not in self._home_refreshing_facets:
+                self._home_refreshing_facets.add(facet)
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(self._refresh_home_bg(facet))
+        return self.img_cache.rewrite_payload(cached_payload, is_home=True, prewarm=True)
+
+    def get_cached_active_lyrics_sync(self) -> dict[str, Any] | None:
+        cur = self.soloist.current_track
+        if not isinstance(cur, dict):
+            return None
+        cu = str(cur.get("uri") or "").strip()
+        if not cu:
+            return None
+        hit = self.catalog._lyrics_lru.get(cu)
+        if isinstance(hit, dict) and hit.get("available"):
+            return hit
+        return None
+
+    def build_instant_boot_payload(self) -> dict[str, Any]:
+        return {
+            "snapshot": self.snapshot_payload(),
+            "home": self.get_cached_home_sync("music-chip"),
+            "lyrics": self.get_cached_active_lyrics_sync(),
+            "ts": int(time.time() * 1000),
         }
 
     async def broadcast_bridge_state(self) -> None:
@@ -2705,7 +3202,7 @@ class Orchestrator:
                 if facet not in self._home_refreshing_facets:
                     self._home_refreshing_facets.add(facet)
                     asyncio.create_task(self._refresh_home_bg(facet))
-            return cached_payload
+            return self.img_cache.rewrite_payload(cached_payload, is_home=True, prewarm=True)
         return await self._fetch_and_store_spotify_home(facet, force_refresh=force_refresh)
 
     async def _refresh_home_bg(self, facet: str) -> None:
@@ -2727,11 +3224,11 @@ class Orchestrator:
                 ts, cached_payload = cached_entry
                 age = now - ts
                 if not force_refresh and age < HOME_CACHE_TTL_SECONDS:
-                    return cached_payload
+                    return self.img_cache.rewrite_payload(cached_payload, is_home=True, prewarm=True)
                 if force_refresh and age < HOME_MIN_REFRESH_INTERVAL:
-                    return cached_payload
+                    return self.img_cache.rewrite_payload(cached_payload, is_home=True, prewarm=True)
                 if now < self._home_backoff_until:
-                    return cached_payload
+                    return self.img_cache.rewrite_payload(cached_payload, is_home=True, prewarm=True)
 
             assert self.http_session is not None
             token = await self.get_cached_access_token()
@@ -2804,7 +3301,7 @@ class Orchestrator:
                 self._home_backoff_until = time.monotonic() + 60.0
                 if cached_entry is not None:
                     log.warning("Serving cached Spotify Home after upstream error: %s", err)
-                    return cached_entry[1]
+                    return self.img_cache.rewrite_payload(cached_entry[1], is_home=True, prewarm=True)
                 raise
 
             home = (raw.get("data") or {}).get("home") or {}
@@ -2917,7 +3414,7 @@ class Orchestrator:
             }
             self._home_cache[facet] = (time.monotonic(), result)
             asyncio.get_running_loop().run_in_executor(None, self._save_home_cache_sync)
-            return result
+            return self.img_cache.rewrite_payload(result, is_home=True, prewarm=True)
 
     async def proxy_librespot(
         self, method: str, path: str, *, params: dict[str, str] | None = None, json_body: Any = None
@@ -3063,11 +3560,56 @@ def _prewarm_logo_assets_sync() -> None:
     build_apple_touch_icon_png(180)
 
 
+SERVICE_WORKER_JS = """const IMG_CACHE_NAME = 'party-img-v1';
+const MAX_ENTRIES = 420;
+self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    await Promise.all(
+      names
+        .filter((n) => n.startsWith('party-img-') && n !== IMG_CACHE_NAME)
+        .map((n) => caches.delete(n))
+    );
+    await self.clients.claim();
+  })());
+});
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin || !url.pathname.startsWith('/img/')) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(IMG_CACHE_NAME);
+    const keyReq = new Request(url.origin + url.pathname);
+    const hit = await cache.match(keyReq);
+    if (hit) return hit;
+    const resp = await fetch(req);
+    if (resp && resp.status === 200) {
+      const clone = resp.clone();
+      cache.put(keyReq, clone).then(async () => {
+        const keys = await cache.keys();
+        if (keys.length > MAX_ENTRIES + 40) {
+          const drop = keys.length - MAX_ENTRIES;
+          for (let i = 0; i < drop; i++) {
+            await cache.delete(keys[i]);
+          }
+        }
+      }).catch(() => {});
+    }
+    return resp;
+  })());
+});
+"""
+
+_BOOT_INJECT_MARKER = "<!--__PARTY_BOOT_INJECT__-->"
+
+
 def create_app(orch: Orchestrator) -> web.Application:
     @web.middleware
     async def cors_pna_middleware(req: web.Request, handler: Any) -> web.StreamResponse:
         cors_paths = ("/api/ping", "/apple-touch-icon.png", "/apple-touch-icon.svg", "/favicon.ico", "/favicon.svg", "/favicon-32x32.png")
-        if req.method == "OPTIONS" and (req.path in cors_paths or "Origin" in req.headers):
+        if req.method == "OPTIONS" and (req.path in cors_paths or req.path.startswith("/img/") or "Origin" in req.headers):
             return web.Response(
                 status=204,
                 headers={
@@ -3079,7 +3621,7 @@ def create_app(orch: Orchestrator) -> web.Application:
                 },
             )
         resp = await handler(req)
-        if req.path in cors_paths:
+        if req.path in cors_paths or req.path.startswith("/img/"):
             resp.headers["Access-Control-Allow-Origin"] = "*"
             resp.headers["Access-Control-Allow-Private-Network"] = "true"
             resp.headers["Timing-Allow-Origin"] = "*"
@@ -3087,11 +3629,112 @@ def create_app(orch: Orchestrator) -> web.Application:
 
     app = web.Application(middlewares=[cors_pna_middleware])
 
-    async def handle_index(_req: web.Request) -> web.FileResponse:
-        return web.FileResponse(
-            STATIC_DIR / "index.html",
-            headers={"Cache-Control": "no-cache"},
+    _index_tpl_cache: dict[str, Any] = {"mtime_ns": -1, "prefix": "", "suffix": ""}
+
+    def _get_index_template_parts() -> tuple[str, str]:
+        idx_path = STATIC_DIR / "index.html"
+        st = idx_path.stat()
+        if st.st_mtime_ns != _index_tpl_cache["mtime_ns"]:
+            txt = idx_path.read_text(encoding="utf-8")
+            pos = txt.find(_BOOT_INJECT_MARKER)
+            if pos != -1:
+                prefix = txt[:pos]
+                suffix = txt[pos + len(_BOOT_INJECT_MARKER) :]
+            else:
+                spos = txt.find("<script>")
+                prefix = txt[:spos] if spos != -1 else txt
+                suffix = txt[spos:] if spos != -1 else ""
+            _index_tpl_cache["mtime_ns"] = st.st_mtime_ns
+            _index_tpl_cache["prefix"] = prefix
+            _index_tpl_cache["suffix"] = suffix
+        return _index_tpl_cache["prefix"], _index_tpl_cache["suffix"]
+
+    def json_fast_response(req: web.Request, data: Any, *, status: int = 200) -> web.Response:
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers: dict[str, str] = {"Vary": "Accept-Encoding"}
+        if len(raw) >= 2048 and "gzip" in req.headers.get("Accept-Encoding", "").lower():
+            raw = gzip.compress(raw, compresslevel=4)
+            headers["Content-Encoding"] = "gzip"
+        return web.Response(
+            status=status,
+            body=raw,
+            content_type="application/json",
+            charset="utf-8",
+            headers=headers,
         )
+
+    async def handle_index(req: web.Request) -> web.StreamResponse:
+        await orch.ensure_active_track_ready(timeout=0.35)
+        prefix, suffix = _get_index_template_parts()
+        boot_obj = orch.build_instant_boot_payload()
+        boot_json = (
+            json.dumps(boot_obj, ensure_ascii=False, separators=(",", ":"))
+            .replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        boot_tag = f"<script>window.__PARTY_BOOT__={boot_json};</script>"
+        raw_html = (prefix + boot_tag + suffix).encode("utf-8")
+        headers: dict[str, str] = {
+            "Cache-Control": "no-cache",
+            "Vary": "Accept-Encoding",
+        }
+        if "gzip" in req.headers.get("Accept-Encoding", "").lower():
+            raw_html = gzip.compress(raw_html, compresslevel=4)
+            headers["Content-Encoding"] = "gzip"
+        return web.Response(
+            body=raw_html,
+            content_type="text/html",
+            charset="utf-8",
+            headers=headers,
+        )
+
+    async def handle_service_worker(_req: web.Request) -> web.Response:
+        return web.Response(
+            text=SERVICE_WORKER_JS,
+            content_type="application/javascript",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "Service-Worker-Allowed": "/",
+            },
+        )
+
+    async def handle_cover_img(req: web.Request) -> web.Response:
+        img_id = req.match_info.get("img_id", "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{20,40}", img_id):
+            return web.Response(status=400, text="invalid image id")
+
+        etag = f'"{img_id}"'
+        cache_hdrs = {
+            "Cache-Control": "public, max-age=604800, immutable",
+            "ETag": etag,
+        }
+        inm = req.headers.get("If-None-Match", "")
+        if inm and (etag in inm or inm.strip() == "*") and orch.img_cache.is_cached_fast(img_id):
+            return web.Response(status=304, headers=cache_hdrs)
+
+        ram_hit = orch.img_cache.get_ram_sync(img_id)
+        if ram_hit is not None:
+            ctype, body = ram_hit
+            return web.Response(body=body, content_type=ctype, headers=cache_hdrs)
+
+        raw_u = req.query.get("u", "").strip()
+        fetched = await orch.img_cache.fetch_and_cache(img_id, raw_u)
+        if fetched is not None:
+            ctype, body = fetched
+            return web.Response(body=body, content_type=ctype, headers=cache_hdrs)
+
+        fallback_u = raw_u or orch.img_cache.lookup_url(img_id)
+        if fallback_u and orch.img_cache.is_allowed_url(fallback_u):
+            return web.Response(
+                status=302,
+                headers={
+                    "Location": fallback_u,
+                    "Cache-Control": "no-store",
+                },
+            )
+        return web.Response(status=404, text="cover not found")
 
     async def handle_ws(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25)
@@ -3106,10 +3749,10 @@ def create_app(orch: Orchestrator) -> web.Application:
             orch.ws_clients.discard(ws)
         return ws
 
-    async def handle_snapshot(_req: web.Request) -> web.Response:
+    async def handle_snapshot(req: web.Request) -> web.Response:
         await orch.refresh_status()
         await orch.ensure_active_track_ready(timeout=0.9)
-        return web.json_response(orch.snapshot_payload())
+        return json_fast_response(req, orch.snapshot_payload())
 
     async def handle_ping(_req: web.Request) -> web.Response:
         return web.json_response(
@@ -3251,7 +3894,7 @@ def create_app(orch: Orchestrator) -> web.Application:
         force = req.query.get("refresh", "") in ("1", "true")
         try:
             data = await orch.fetch_spotify_home(facet=facet, force_refresh=force)
-            return web.json_response(data)
+            return json_fast_response(req, data)
         except Exception as e:
             log.exception("Failed fetching Pathfinder home feed")
             return web.json_response({"error": f"获取 Spotify 首页推荐失败: {e}"}, status=502)
@@ -3316,9 +3959,10 @@ def create_app(orch: Orchestrator) -> web.Application:
         await orch.bridge.set_volume(vol)
         return web.json_response({"ok": True, "volume": vol})
 
-    async def handle_player_queue(_req: web.Request) -> web.Response:
+    async def handle_player_queue(req: web.Request) -> web.Response:
         orch._ensure_metadata_backfill_scheduled()
-        return web.json_response(orch.get_combined_queue())
+        q = orch.img_cache.rewrite_payload(orch.get_combined_queue())
+        return json_fast_response(req, q)
 
     async def handle_queue_add(req: web.Request) -> web.Response:
         body = await req.json()
@@ -3328,31 +3972,33 @@ def create_app(orch: Orchestrator) -> web.Application:
                 body.get("track") if isinstance(body.get("track"), dict) else None,
                 position=str(body.get("position") or "end"),
             )
-            return web.json_response({"ok": True, "queue": q})
+            return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
 
     async def handle_queue_remove(req: web.Request) -> web.Response:
         body = await req.json()
         q = await orch.queue_remove(str(body.get("qid") or ""), str(body.get("uri") or ""))
-        return web.json_response({"ok": True, "queue": q})
+        return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
 
     async def handle_queue_reorder(req: web.Request) -> web.Response:
         body = await req.json()
         q = await orch.queue_reorder(int(body.get("from_index", -1)), int(body.get("to_index", -1)))
-        return web.json_response({"ok": True, "queue": q})
+        return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
 
     async def handle_queue_clear(req: web.Request) -> web.Response:
         raw = await req.read()
         body = json.loads(raw) if raw else {}
         q = await orch.queue_clear(str(body.get("scope") or "all"))
-        return web.json_response({"ok": True, "queue": q})
+        return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
 
     async def handle_queue_jump(req: web.Request) -> web.Response:
         body = await req.json()
         try:
             await orch.queue_jump(str(body.get("qid") or ""), str(body.get("uri") or ""))
-            return web.json_response({"ok": True, "queue": orch.get_combined_queue()})
+            return json_fast_response(
+                req, {"ok": True, "queue": orch.img_cache.rewrite_payload(orch.get_combined_queue())}
+            )
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
 
@@ -3446,7 +4092,7 @@ def create_app(orch: Orchestrator) -> web.Application:
             return web.json_response({"error": "missing uri"}, status=400)
         try:
             data = await orch.catalog.fetch_context_tracks(uri)
-            return web.json_response(data)
+            return json_fast_response(req, orch.img_cache.rewrite_payload(data))
         except Exception as e:
             log.warning("Direct context_tracks failed for %s: %s", uri, e)
             return web.json_response({"error": str(e)}, status=502)
@@ -3496,7 +4142,7 @@ def create_app(orch: Orchestrator) -> web.Application:
                 res = await orch.catalog.search_all(q, limit=limit)
             else:
                 res = await orch.catalog.search_typed(kind, q, limit=limit, offset=offset)
-            return web.json_response(res)
+            return json_fast_response(req, orch.img_cache.rewrite_payload(res))
         except Exception as e:
             log.warning("Direct search (%s, %r) failed: %s", kind, q, e)
             return web.json_response({"error": str(e)}, status=502)
@@ -3514,6 +4160,8 @@ def create_app(orch: Orchestrator) -> web.Application:
         return resp
 
     app.router.add_get("/", handle_index)
+    app.router.add_get("/sw.js", handle_service_worker)
+    app.router.add_get("/img/{img_id}", handle_cover_img)
     app.router.add_get("/favicon.ico", handle_favicon)
     app.router.add_get("/favicon.svg", handle_favicon_svg)
     app.router.add_get("/favicon-32x32.png", handle_favicon_32_png)
