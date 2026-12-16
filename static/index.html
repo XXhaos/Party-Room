@@ -2791,8 +2791,8 @@
       const msHint = typeof nh.spotify_ms === 'number' ? ` · 延迟 ${nh.spotify_ms}ms` : '';
       netBtn.title = `当前出口: ${b.net_summary || '直连'}${msHint}（点击打开网络与代理设置）`;
 
-      if (b.share_url) {
-        document.getElementById('share-url-text').textContent = b.share_url;
+      if (b.smart_qr_url || b.share_url) {
+        document.getElementById('share-url-text').textContent = b.smart_qr_url || b.share_url;
       }
 
       // Real Spotify Avatar + Display Name
@@ -3673,8 +3673,8 @@
     function renderWifiShareState(ws) {
       currentWifiShare = ws || { configured: false, ssid: '' };
       const ts = Date.now();
-      const shareUrl = ws.smart_qr_url || ws.share_url || state.bridge?.share_url || location.origin;
-      document.getElementById('share-url-text').textContent = ws.share_url || state.bridge?.share_url || location.origin;
+      const shareUrl = ws.smart_qr_url || ws.share_url || state.bridge?.smart_qr_url || state.bridge?.share_url || location.origin;
+      document.getElementById('share-url-text').textContent = shareUrl;
       document.getElementById('qr-img-single').src = '/api/qrcode.svg?t=' + ts;
 
       const box = document.getElementById('share-modal-box');
@@ -3762,8 +3762,26 @@
 
     function copyShareUrl() {
       const txt = document.getElementById('share-url-text').textContent || location.origin;
-      navigator.clipboard?.writeText(txt);
-      toast('✓ 已复制 Party Room 链接');
+      const done = () => toast('✓ 已复制 Party Room 智能进房链接');
+      const fallback = () => {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, txt.length);
+        try { document.execCommand('copy'); } catch {}
+        document.body.removeChild(ta);
+        done();
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(fallback);
+      } else {
+        fallback();
+      }
     }
 
     /* ============ NETWORK & GATEWAY MODAL ============ */

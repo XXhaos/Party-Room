@@ -2147,7 +2147,7 @@ class Orchestrator:
             "hide_plain_pwd": hide_pwd,
             "share_url": self.get_share_url(),
             "lan_share_url": self.get_lan_share_url(),
-            "smart_qr_url": self.get_smart_qr_url(include_secret=False),
+            "smart_qr_url": self.get_smart_qr_url(include_secret=True),
         }
 
     def get_lan_share_url(self) -> str:
@@ -2232,6 +2232,7 @@ class Orchestrator:
                 "display_name": self.display_name,
                 "avatar_url": self.avatar_url,
                 "share_url": self.get_share_url(),
+                "smart_qr_url": self.get_smart_qr_url(include_secret=True),
                 "net_summary": net_st["effective_proxy"],
                 "net_health": self._net_health,
                 "gateway_degraded": net_st["gateway_degraded"],
