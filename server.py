@@ -1,0 +1,3210 @@
+#!/usr/bin/env python3
+"""
+JBL Authentics 200 — Mac Low-Latency Spotify Connect + LAN Shared Web Controller.
+
+Architecture:
+  1. Supervises `go-librespot` (persistent Spotify session, internal search & library API,
+     s16le 44.1kHz stereo PCM output to a managed non-blocking FIFO).
+  2. Bridges PCM into `cliairplay` using native AirPlay 2 Buffered (type 103) + PTP clock
+     bound directly to LAN `en0`, enabling hardware `FLUSHBUFFERED` warm track switches
+     (~0.3-0.8s) and complete isolation from macOS system audio.
+  3. Serves a zero-login responsive Web UI + real-time WebSocket state broadcaster on :8095
+     so anyone on the home LAN can search, browse playlists, queue, skip, and adjust volume.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import errno
+import html
+import io
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import math
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+import zlib
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+try:
+    from aiohttp_socks import ProxyConnector
+except ImportError:
+    ProxyConnector = None  # type: ignore[assignment]
+import qrcode
+import qrcode.image.svg
+import yaml
+
+from soloist_engine import SoloistEngine
+from spotify_catalog import SpotifyCatalogClient
+from tls_manager import CloudflareAcmeTlsManager
+
+BASE_DIR = Path(__file__).resolve().parent
+BIN_DIR = BASE_DIR / "bin"
+DATA_DIR = BASE_DIR / "data"
+LIBRESPOT_DIR = DATA_DIR / "go-librespot"
+CACHE_DIR = DATA_DIR / "audio-cache"
+RUN_DIR = BASE_DIR / "run"
+STATIC_DIR = BASE_DIR / "static"
+
+GO_LIBRESPOT_BIN = BIN_DIR / "go-librespot"
+CLIAIRPLAY_BIN = BIN_DIR / "cliairplay"
+
+PCM_FIFO_PATH = RUN_DIR / "spotify_pcm.fifo"
+CMD_FIFO_PATH = RUN_DIR / "cliairplay_cmd.fifo"
+
+LIBRESPOT_API = "http://127.0.0.1:3678"
+LIBRESPOT_WS = "ws://127.0.0.1:3678/events"
+
+WEB_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
+WEB_PORT = int(os.environ.get("WEB_PORT", "8095"))
+WEB_ENABLE_PORT_80 = os.environ.get("WEB_ENABLE_PORT_80", "0") in ("1", "true", "yes")
+HOST_ROUTER_IP = os.environ.get("HOST_ROUTER_IP", "10.11.30.1")
+NETWORK_CONFIG_PATH = DATA_DIR / "network.json"
+PROFILE_CACHE_PATH = DATA_DIR / "profile_cache.json"
+SHARED_QUEUE_PATH = DATA_DIR / "shared_queue.json"
+WIFI_SHARE_PATH = DATA_DIR / "wifi_share.json"
+VOLUME_STATE_PATH = DATA_DIR / "volume_state.json"
+
+DEFAULT_JBL_IP = os.environ.get("JBL_IP", "10.11.30.239")
+DEFAULT_JBL_PORT = int(os.environ.get("JBL_PORT", "7000"))
+DEFAULT_JBL_MDNS_HOST = "audiocast_cb6d.local."
+JBL_AIRPLAY_TXT = (
+    "acl=0 deviceid=E8:09:59:0D:F2:6D features=0xC05F8A00,0x801C340 "
+    "fex=AIpfwEDDAQgQIQ rsf=0x4 fv=p20.26-24-31-50-00 flags=0x4 "
+    "model=JBL_Authentics_200 manufacturer=Harman serialNumber=GG1450-FP0007069 "
+    "protovers=1.1 srcvers=366.0 pi=717a4884-6e78-461d-bd49-24711f9a87ba "
+    "gid=717a4884-6e78-461d-bd49-24711f9a87ba gcgl=0 "
+    "pk=c39f5ac78c747e459a6c271005c5604862ed9b59ba1a31682f734a69e482ecf6"
+)
+
+SURGE_HTTP_PROXY = "http://127.0.0.1:6152"
+SPOTIFY_PATHFINDER_URL = "https://api-partner.spotify.com/pathfinder/v2/query"
+DEFAULT_HOME_QUERY_HASH = "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0"
+HOME_CACHE_TTL_SECONDS = 600.0        # 10 min on-demand cache (zero background polling)
+HOME_MIN_REFRESH_INTERVAL = 20.0      # Min 20s cooldown between manual upstream refreshes
+TOKEN_CACHE_TTL_SECONDS = 3000.0      # Cache Login5 bearer token for 50 min (valid 60 min)
+IDLE_DISCONNECT_SECONDS = 600.0       # Free speaker AirPlay session after 10 min paused
+MAX_PREBUFFER_BYTES = 44100 * 4 * 2   # Max 2s s16le stereo prebuffer during cold connect
+MAX_STDIN_BACKLOG_BYTES = 512 * 1024  # 512 KB backpressure guard on cliairplay pipe
+LOG_DIR = DATA_DIR / "logs"
+
+
+def setup_logging() -> logging.Logger:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Trim launchd stdout log on startup if it ever grew past 5 MB
+    svc_log = LOG_DIR / "service.log"
+    with contextlib.suppress(Exception):
+        if svc_log.exists() and svc_log.stat().st_size > 5 * 1024 * 1024:
+            tail_bytes = svc_log.read_bytes()[-512 * 1024 :]
+            svc_log.write_bytes(tail_bytes)
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    rot_handler = RotatingFileHandler(
+        LOG_DIR / "app.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    rot_handler.setFormatter(fmt)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    root.addHandler(rot_handler)
+    root.addHandler(stream_handler)
+    return logging.getLogger("jbl-bridge")
+
+
+log = setup_logging()
+
+
+def _is_valid_ipv4(ip: str) -> bool:
+    parts = ip.strip().split(".")
+    if len(parts) != 4:
+        return False
+    for p in parts:
+        if not p.isdigit() or not (0 <= int(p) <= 255):
+            return False
+    return True
+
+
+def get_lan_ip_and_iface(target_ip: str = DEFAULT_JBL_IP) -> tuple[str, str]:
+    """Detect primary LAN IPv4 and interface name across Linux Docker (eth0) and macOS (en0)."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "route", "get", target_ip], text=True, timeout=1.5
+            ).strip()
+            tokens = out.split()
+            dev = tokens[tokens.index("dev") + 1] if "dev" in tokens else "eth0"
+            src = tokens[tokens.index("src") + 1] if "src" in tokens else ""
+            if src and not src.startswith("127."):
+                return src, dev
+        with contextlib.suppress(Exception):
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, timeout=1.5
+            ).strip()
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[1] not in ("lo",):
+                    ip = parts[3].split("/")[0]
+                    if not ip.startswith(("127.", "198.18.")):
+                        return ip, parts[1]
+    else:
+        for iface in ("en0", "en1"):
+            with contextlib.suppress(Exception):
+                out = subprocess.check_output(
+                    ["/usr/sbin/ipconfig", "getifaddr", iface], text=True, timeout=1.5
+                ).strip()
+                if out and not out.startswith(("198.18.", "127.")):
+                    return out, iface
+
+    with contextlib.suppress(Exception):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((target_ip, 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith(("198.18.", "127.")):
+            return ip, ("eth0" if sys.platform.startswith("linux") else "en0")
+    return "10.11.30.50", ("eth0" if sys.platform.startswith("linux") else "en0")
+
+
+def get_lan_ip(target_ip: str = DEFAULT_JBL_IP) -> str:
+    return get_lan_ip_and_iface(target_ip)[0]
+
+
+def is_tcp_reachable(host: str, port: int, timeout: float = 0.4, bind_ip: str | None = None) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        if bind_ip:
+            s.bind((bind_ip, 0))
+        return s.connect_ex((host, port)) == 0
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def _mdns_query_ipv4(hostname: str, bind_ip: str, timeout: float = 1.2) -> str | None:
+    """Zero-dependency UDP mDNS A-record resolver (works inside slim Linux containers & macOS)."""
+    labels = [lbl for lbl in hostname.strip(".").split(".") if lbl]
+    qname = b"".join(bytes([len(l)]) + l.encode("ascii") for l in labels) + b"\x00"
+    pkt = struct.pack("!HHHHHH", 0x1234, 0x0000, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(timeout)
+    try:
+        with contextlib.suppress(Exception):
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bind_ip))
+        sock.sendto(pkt, ("224.0.0.251", 5353))
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            data, addr = sock.recvfrom(1500)
+            if addr and addr[0] and addr[0] != bind_ip and addr[0].startswith(("10.", "192.168.", "172.")):
+                if qname[:-1].lower() in data.lower():
+                    return addr[0]
+    except Exception:
+        return None
+    finally:
+        sock.close()
+    return None
+
+
+async def resolve_jbl_ip(configured_ip: str, lan_ip: str) -> str:
+    """Verify configured JBL IP first; fall back to mDNS lookup if speaker IP ever changed."""
+    ok = await asyncio.to_thread(is_tcp_reachable, configured_ip, DEFAULT_JBL_PORT, 0.5, lan_ip)
+    if ok:
+        return configured_ip
+    found = await asyncio.to_thread(_mdns_query_ipv4, DEFAULT_JBL_MDNS_HOST, lan_ip, 1.2)
+    if found and await asyncio.to_thread(is_tcp_reachable, found, DEFAULT_JBL_PORT, 0.5, lan_ip):
+        log.info("Resolved JBL speaker via mDNS at %s", found)
+        return found
+    return configured_ip
+
+
+class NetworkManager:
+    """
+    Manages container-level network routing (default gateway + DNS in isolated macvlan mode)
+    and application-level HTTP / HTTPS / SOCKS5 proxy settings with automatic direct fallback.
+    Includes a multi-layer host-namespace guard so the soft router's host routing is NEVER touched.
+    """
+
+    def __init__(self) -> None:
+        self.config: dict[str, Any] = self._default_config()
+        self.gateway_degraded: bool = False
+        self.proxy_degraded: bool = False
+        self.active_gateway: str = ""
+        self.effective_proxy_url: str | None = None
+        self.port_80_bound: bool = False
+        self.load()
+
+    @staticmethod
+    def _default_config() -> dict[str, Any]:
+        default_mode = os.environ.get("DEFAULT_PROXY_MODE", "http").strip().lower()
+        if default_mode not in ("none", "http", "https", "socks5"):
+            default_mode = "none"
+        return {
+            "proxy_mode": default_mode,
+            "proxy_host": os.environ.get("DEFAULT_PROXY_HOST", "10.11.30.131").strip(),
+            "proxy_port": int(os.environ.get("DEFAULT_PROXY_PORT", "6152")),
+            "proxy_user": "",
+            "proxy_pass": "",
+            "default_gateway": os.environ.get("DEFAULT_GATEWAY", "10.11.30.1").strip(),
+            "fallback_gateway": os.environ.get("FALLBACK_GATEWAY", HOST_ROUTER_IP).strip(),
+            "dns_servers": ["223.5.5.5", "119.29.29.29"],
+            "auto_fallback": True,
+            "jbl_ip": DEFAULT_JBL_IP,
+        }
+
+    def can_manage_gateway(self) -> bool:
+        """
+        4-layer physical safety fence: ONLY allow `ip route replace default` inside an isolated
+        Linux Docker macvlan container namespace, NEVER on macOS or in Docker `--network host`.
+        """
+        if not sys.platform.startswith("linux"):
+            return False
+        if not Path("/.dockerenv").exists():
+            return False
+        if os.environ.get("CONTAINER_NET_MODE", "").strip().lower() != "macvlan":
+            return False
+        if Path("/sys/class/net/br-lan").exists():
+            return False
+        with contextlib.suppress(Exception):
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, timeout=1.5)
+            if f" {HOST_ROUTER_IP}/" in out:
+                return False
+        return True
+
+    def load(self) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if NETWORK_CONFIG_PATH.exists():
+            with contextlib.suppress(Exception):
+                loaded = json.loads(NETWORK_CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.config.update(self._sanitize(loaded))
+                    return
+        self.save()
+
+    def _sanitize(self, raw: dict[str, Any]) -> dict[str, Any]:
+        base = dict(self.config)
+        mode = str(raw.get("proxy_mode", base["proxy_mode"]) or "none").strip().lower()
+        if mode not in ("none", "http", "https", "socks5"):
+            raise ValueError("代理类型必须是 none / http / https / socks5")
+        phost = str(raw.get("proxy_host", base["proxy_host"]) or "").strip()
+        pport = int(raw.get("proxy_port") or base["proxy_port"] or 6152)
+        if not (1 <= pport <= 65535):
+            raise ValueError("代理端口范围必须在 1–65535")
+
+        dgw = str(raw.get("default_gateway", base["default_gateway"]) or "").strip()
+        fgw = str(raw.get("fallback_gateway", base["fallback_gateway"]) or HOST_ROUTER_IP).strip()
+        if dgw and not _is_valid_ipv4(dgw):
+            raise ValueError(f"无效的默认网关 IPv4 地址: {dgw}")
+        if fgw and not _is_valid_ipv4(fgw):
+            raise ValueError(f"无效的备用网关 IPv4 地址: {fgw}")
+
+        jbl_ip = str(raw.get("jbl_ip", base["jbl_ip"]) or DEFAULT_JBL_IP).strip()
+        if not _is_valid_ipv4(jbl_ip):
+            raise ValueError(f"无效的音响 IPv4 地址: {jbl_ip}")
+
+        raw_dns = raw.get("dns_servers", base["dns_servers"])
+        if isinstance(raw_dns, str):
+            dns_list = [x.strip() for x in re.split(r"[,;\s]+", raw_dns) if x.strip()]
+        elif isinstance(raw_dns, list):
+            dns_list = [str(x).strip() for x in raw_dns if str(x).strip()]
+        else:
+            dns_list = ["223.5.5.5", "119.29.29.29"]
+        for d in dns_list:
+            if not _is_valid_ipv4(d):
+                raise ValueError(f"无效的 DNS IPv4 地址: {d}")
+        if not dns_list:
+            dns_list = ["223.5.5.5", "119.29.29.29"]
+
+        return {
+            "proxy_mode": mode,
+            "proxy_host": phost,
+            "proxy_port": pport,
+            "proxy_user": str(raw.get("proxy_user", base.get("proxy_user", "")) or "").strip(),
+            "proxy_pass": str(raw.get("proxy_pass", base.get("proxy_pass", "")) or "").strip(),
+            "default_gateway": dgw or HOST_ROUTER_IP,
+            "fallback_gateway": fgw or HOST_ROUTER_IP,
+            "dns_servers": dns_list[:4],
+            "auto_fallback": bool(raw.get("auto_fallback", base.get("auto_fallback", True))),
+            "jbl_ip": jbl_ip,
+        }
+
+    def save(self) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        raw_bytes = json.dumps(self.config, ensure_ascii=False, indent=2).encode("utf-8")
+        tmp = DATA_DIR / "network.json.tmp"
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, NETWORK_CONFIG_PATH)
+
+    def update(self, new_fields: dict[str, Any]) -> None:
+        self.config = self._sanitize(new_fields)
+        self.save()
+
+    @staticmethod
+    def build_proxy_url(cfg: dict[str, Any], *, mask_secret: bool = False) -> str | None:
+        mode = cfg.get("proxy_mode", "none")
+        host = cfg.get("proxy_host", "")
+        port = cfg.get("proxy_port", 0)
+        if mode == "none" or not host or not port:
+            return None
+        user = cfg.get("proxy_user", "")
+        pw = cfg.get("proxy_pass", "")
+        auth = ""
+        if user:
+            if mask_secret and pw:
+                auth = f"{urllib.parse.quote(user)}:******@"
+            elif pw:
+                auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@"
+            else:
+                auth = f"{urllib.parse.quote(user)}@"
+        return f"{mode}://{auth}{host}:{port}"
+
+    @staticmethod
+    def _read_current_gateway() -> str:
+        if sys.platform.startswith("linux"):
+            with contextlib.suppress(Exception):
+                out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True, timeout=1.5)
+                toks = out.split()
+                if "via" in toks:
+                    return toks[toks.index("via") + 1]
+        return ""
+
+    @staticmethod
+    def _probe_gateway_alive(gw_ip: str) -> bool:
+        if not gw_ip:
+            return False
+        # Fast TCP check for common Surge gateway/proxy ports first (<2ms on LAN)
+        for port in (6152, 6153, 53, 80):
+            if is_tcp_reachable(gw_ip, port, timeout=0.35):
+                return True
+        if sys.platform.startswith("linux"):
+            with contextlib.suppress(Exception):
+                r = subprocess.run(
+                    ["ping", "-c", "1", "-W", "1", gw_ip],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+                return r.returncode == 0
+        return False
+
+    def apply_routing_and_proxy_sync(self) -> tuple[bool, str | None]:
+        """
+        Synchronously reconcile container default gateway, /etc/resolv.conf, and effective proxy.
+        Returns (proxy_changed, effective_proxy_url).
+        """
+        cfg = self.config
+        if self.can_manage_gateway():
+            target_gw = cfg["default_gateway"]
+            fb_gw = cfg["fallback_gateway"] or HOST_ROUTER_IP
+            desired_gw = target_gw
+            degraded = False
+            if target_gw != fb_gw and cfg.get("auto_fallback", True):
+                if not self._probe_gateway_alive(target_gw):
+                    desired_gw = fb_gw
+                    degraded = True
+            cur_gw = self._read_current_gateway()
+            if desired_gw and cur_gw != desired_gw:
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["ip", "route", "replace", "default", "via", desired_gw],
+                        check=True,
+                        timeout=2.0,
+                    )
+                    log.info("Container default gateway updated: %s -> %s (degraded=%s)", cur_gw, desired_gw, degraded)
+            self.active_gateway = self._read_current_gateway() or desired_gw
+            self.gateway_degraded = degraded
+
+            # Ensure /etc/resolv.conf inside macvlan container has working DNS + public fallback
+            dns_list = list(cfg.get("dns_servers") or [])
+            if degraded:
+                dns_list = [d for d in dns_list if d != target_gw]
+            for pub_dns in ("223.5.5.5", "119.29.29.29"):
+                if pub_dns not in dns_list:
+                    dns_list.append(pub_dns)
+            resolv_txt = "".join(f"nameserver {d}\n" for d in dns_list[:3]) + "options timeout:1 attempts:2\n"
+            with contextlib.suppress(Exception):
+                resolv_path = Path("/etc/resolv.conf")
+                if not resolv_path.exists() or resolv_path.read_text(errors="ignore") != resolv_txt:
+                    resolv_path.write_text(resolv_txt, encoding="utf-8")
+        else:
+            self.active_gateway = self._read_current_gateway()
+            self.gateway_degraded = False
+
+        # Resolve effective application proxy
+        raw_proxy = self.build_proxy_url(cfg)
+        prev_eff = self.effective_proxy_url
+        if not raw_proxy:
+            self.effective_proxy_url = None
+            self.proxy_degraded = False
+        else:
+            phost = cfg["proxy_host"]
+            pport = int(cfg["proxy_port"])
+            reachable = is_tcp_reachable(phost, pport, timeout=0.45)
+            if reachable:
+                self.effective_proxy_url = raw_proxy
+                self.proxy_degraded = False
+            elif cfg.get("auto_fallback", True):
+                self.effective_proxy_url = None
+                self.proxy_degraded = True
+            else:
+                self.effective_proxy_url = raw_proxy
+                self.proxy_degraded = True
+
+        if self.can_manage_gateway():
+            self._sync_transparent_redsocks(self.effective_proxy_url)
+
+        return (self.effective_proxy_url != prev_eff), self.effective_proxy_url
+
+    def _sync_transparent_redsocks(self, eff_proxy: str | None) -> None:
+        """
+        Inside the isolated macvlan container netns ONLY (never on host), configure redsocks +
+        container-local iptables OUTPUT NAT so closed-source binaries (like Spotify Soloist)
+        route 100% of outbound internet TCP connections through the configured HTTP/SOCKS5 proxy.
+        """
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        rs_conf = RUN_DIR / "redsocks.conf"
+        if not eff_proxy:
+            with contextlib.suppress(Exception):
+                while subprocess.run(
+                    ["iptables", "-t", "nat", "-C", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+                ).returncode == 0:
+                    subprocess.run(
+                        ["iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+                    )
+                subprocess.run(["iptables", "-t", "nat", "-F", "REDSOCKS"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+                subprocess.run(["pkill", "-x", "redsocks"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+                if rs_conf.exists():
+                    rs_conf.unlink()
+            return
+
+        cfg = self.config
+        phost = cfg["proxy_host"]
+        pport = int(cfg["proxy_port"])
+        pmode = cfg["proxy_mode"]
+        rs_type = "socks5" if pmode == "socks5" else "http-connect"
+        with contextlib.suppress(Exception):
+            phost_ip = phost if _is_valid_ipv4(phost) else socket.gethostbyname(phost)
+        if not _is_valid_ipv4(phost_ip):
+            return
+
+        auth_lines = ""
+        if cfg.get("proxy_user"):
+            u = cfg["proxy_user"].replace('"', '\\"')
+            p = cfg.get("proxy_pass", "").replace('"', '\\"')
+            auth_lines = f'  login = "{u}";\n  password = "{p}";\n'
+
+        conf_txt = (
+            "base {\n  log_debug = off;\n  log_info = off;\n  daemon = on;\n  redirector = iptables;\n}\n"
+            f"redsocks {{\n  local_ip = 127.0.0.1;\n  local_port = 12345;\n"
+            f"  ip = {phost_ip};\n  port = {pport};\n  type = {rs_type};\n{auth_lines}}}\n"
+        )
+        need_reload = (not rs_conf.exists()) or (rs_conf.read_text(errors="ignore") != conf_txt)
+        rs_alive = subprocess.run(
+            ["pgrep", "-x", "redsocks"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode == 0
+        if need_reload or not rs_alive:
+            rs_conf.write_text(conf_txt, encoding="utf-8")
+            subprocess.run(["pkill", "-x", "redsocks"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["redsocks", "-c", str(rs_conf)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Reconcile container-private OUTPUT NAT rules (bypassing LAN, loopback, multicast & proxy IP)
+        with contextlib.suppress(Exception):
+            subprocess.run(["iptables", "-t", "nat", "-N", "REDSOCKS"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["iptables", "-t", "nat", "-F", "REDSOCKS"], check=True)
+            for cidr in (
+                f"{phost_ip}/32", "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8",
+                "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+            ):
+                subprocess.run(["iptables", "-t", "nat", "-A", "REDSOCKS", "-d", cidr, "-j", "RETURN"], check=True)
+            subprocess.run(
+                ["iptables", "-t", "nat", "-A", "REDSOCKS", "-p", "tcp", "-j", "REDIRECT", "--to-ports", "12345"],
+                check=True,
+            )
+            if subprocess.run(
+                ["iptables", "-t", "nat", "-C", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode != 0:
+                subprocess.run(["iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDSOCKS"], check=True)
+
+    def status_dict(self) -> dict[str, Any]:
+        lan_ip, iface = get_lan_ip_and_iface(self.config.get("jbl_ip", DEFAULT_JBL_IP))
+        safe_cfg = dict(self.config)
+        if safe_cfg.get("proxy_pass"):
+            safe_cfg["proxy_pass"] = "******"
+        return {
+            "config": safe_cfg,
+            "runtime": {
+                "container_ip": lan_ip,
+                "iface": iface,
+                "can_manage_gateway": self.can_manage_gateway(),
+                "active_gateway": self.active_gateway or self._read_current_gateway(),
+                "gateway_degraded": self.gateway_degraded,
+                "configured_proxy": self.build_proxy_url(self.config, mask_secret=True) or "直连（未启用代理）",
+                "effective_proxy": (
+                    self.build_proxy_url(self.config, mask_secret=True)
+                    if self.effective_proxy_url
+                    else ("已自动回退直连（代理离线）" if self.proxy_degraded else "直连")
+                ),
+                "proxy_degraded": self.proxy_degraded,
+            },
+        }
+
+
+class AirPlayBridge:
+    """
+    Persistent low-latency AirPlay 2 PTP + Buffered audio bridge to JBL Authentics 200.
+    Preserves strict 4-byte PCM frame alignment across flushes and track transitions.
+    """
+
+    def __init__(self, orchestrator: "Orchestrator") -> None:
+        self.orch = orchestrator
+        self.proc: asyncio.subprocess.Process | None = None
+        self.pcm_fd: int | None = None
+        self.cmd_fd: int | None = None
+
+        self.state: str = "DISCONNECTED"  # DISCONNECTED | CONNECTING | READY | FLUSHING | STREAMING | STANDBY
+        self.volume: int = self._load_saved_volume()
+        self.want_playing: bool = False
+        self.is_buffering: bool = False
+        self.current_meta: dict[str, Any] = {}
+
+        self._fifo_rem = bytearray()
+        self._prebuffer = bytearray()
+        self._bytes_fed_since_flush: int = 0
+        self._generation: int = 0
+        self._trim_silence_until: float = 0.0
+        self._burst_budget: int = 0
+        self._pump_task: asyncio.Task[None] | None = None
+
+        self.connected_ev = asyncio.Event()
+        self.clock_ready_ev = asyncio.Event()
+        self.audio_ready_ev = asyncio.Event()
+        self.flushed_ev = asyncio.Event()
+
+        self._op_lock = asyncio.Lock()
+        self._start_task: asyncio.Task[None] | None = None
+        self._idle_task: asyncio.Task[None] | None = None
+        self._reader_tasks: list[asyncio.Task[None]] = []
+        self.jbl_ip: str = DEFAULT_JBL_IP
+        self.last_error: str | None = None
+
+    def setup_fifos(self) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        for p in (PCM_FIFO_PATH, CMD_FIFO_PATH):
+            if p.exists() and not p.is_fifo():
+                p.unlink()
+            if not p.exists():
+                os.mkfifo(p, 0o600)
+
+        self.pcm_fd = os.open(str(PCM_FIFO_PATH), os.O_RDWR | os.O_NONBLOCK)
+        self._pump_task = asyncio.create_task(self._paced_pcm_pump())
+        log.info("PCM FIFO ready with 1.0x real-time 44.1kHz pacer at %s", PCM_FIFO_PATH)
+
+    def close_fifos(self) -> None:
+        if self._pump_task and not self._pump_task.done():
+            self._pump_task.cancel()
+        self._pump_task = None
+        if self.pcm_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.pcm_fd)
+            self.pcm_fd = None
+        if self.cmd_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.cmd_fd)
+            self.cmd_fd = None
+
+    def _drain_pcm_fifo_aligned(self) -> None:
+        """Drain OS FIFO while keeping 0..3 residual bytes so s16le stereo framing never shifts."""
+        if self.pcm_fd is None:
+            return
+        while True:
+            try:
+                chunk = os.read(self.pcm_fd, 65536)
+                if not chunk:
+                    break
+                self._fifo_rem.extend(chunk)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                break
+        rem = len(self._fifo_rem) % 4
+        if rem == 0:
+            self._fifo_rem.clear()
+        else:
+            del self._fifo_rem[:-rem]
+
+    async def _paced_pcm_pump(self) -> None:
+        """
+        Real-time 1.0x monotonic PCM pacer (3,528 bytes = 882 stereo s16le frames = exact 20.000ms at 44.1kHz).
+        Required for PulseAudio module-pipe-sink: reading unpaced causes PA to render silence faster than Soloist;
+        not reading during Soloist `buffering` leaves Soloist corked.
+        """
+        TICK_SEC = 0.020
+        TICK_BYTES = 3528  # 44100 Hz * 4 bytes/frame * 0.020s = exact integer 3528
+        next_tick = time.monotonic()
+
+        while self.pcm_fd is not None:
+            now = time.monotonic()
+            if now < next_tick:
+                await asyncio.sleep(next_tick - now)
+            next_tick += TICK_SEC
+            if time.monotonic() - next_tick > 0.12:
+                next_tick = time.monotonic()
+
+            if not self.want_playing and not self.is_buffering:
+                next_tick = time.monotonic() + 0.04
+                continue
+
+            want_read = TICK_BYTES + self._burst_budget
+            try:
+                chunk = os.read(self.pcm_fd, want_read)
+            except (BlockingIOError, OSError):
+                continue
+            if not chunk:
+                continue
+
+            self._fifo_rem.extend(chunk)
+            aligned = (len(self._fifo_rem) // 4) * 4
+            if aligned == 0:
+                continue
+            frames = bytes(self._fifo_rem[:aligned])
+            del self._fifo_rem[:aligned]
+
+            if self._burst_budget > 0 and aligned > TICK_BYTES:
+                self._burst_budget = max(0, self._burst_budget - (aligned - TICK_BYTES))
+
+            if self.is_buffering:
+                # Drain corked PulseAudio frames while Soloist buffers without pushing silence to AirPlay
+                continue
+
+            if not self.want_playing:
+                continue
+
+            # Trim leading pure-zero padding frames right after track start/skip
+            if time.monotonic() < self._trim_silence_until:
+                first_nz = -1
+                mv = memoryview(frames)
+                for off in range(0, len(frames), 4):
+                    if mv[off : off + 4] != b"\x00\x00\x00\x00":
+                        first_nz = off
+                        break
+                if first_nz == -1:
+                    continue
+                frames = frames[first_nz:]
+                self._trim_silence_until = 0.0
+
+            self._feed_aligned_pcm(frames)
+
+    def _feed_aligned_pcm(self, frames: bytes) -> None:
+        if not frames:
+            return
+        if self.state == "STREAMING" and self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
+            if self._write_pcm_safe(frames):
+                self._bytes_fed_since_flush += len(frames)
+            return
+
+        if self.state == "READY" and self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
+            if self._prebuffer:
+                if self._write_pcm_safe(bytes(self._prebuffer)):
+                    self._bytes_fed_since_flush += len(self._prebuffer)
+                self._prebuffer.clear()
+            if self._write_pcm_safe(frames):
+                self._bytes_fed_since_flush += len(frames)
+            if self._bytes_fed_since_flush >= 3528:
+                self._schedule_anchor_start()
+            return
+
+        # CONNECTING / FLUSHING / DISCONNECTED: hold in bounded frame-aligned prebuffer
+        self._prebuffer.extend(frames)
+        if len(self._prebuffer) > MAX_PREBUFFER_BYTES:
+            drop = ((len(self._prebuffer) - MAX_PREBUFFER_BYTES) // 4) * 4
+            if drop > 0:
+                del self._prebuffer[:drop]
+
+        if self.state == "DISCONNECTED":
+            self._schedule_anchor_start()
+
+    def _write_pcm_safe(self, data: bytes) -> bool:
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return False
+        transport = getattr(self.proc.stdin, "transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                if transport.get_write_buffer_size() > MAX_STDIN_BACKLOG_BYTES:
+                    log.warning("cliairplay stdin backlog > %d bytes; dropping frame chunk to protect memory", MAX_STDIN_BACKLOG_BYTES)
+                    return False
+        try:
+            self.proc.stdin.write(data)
+            return True
+        except Exception as e:
+            log.warning("cliairplay stdin write error: %s", e)
+            return False
+
+    def _send_cmd(self, payload: str) -> None:
+        if self.cmd_fd is None or self.proc is None or self.proc.returncode is not None:
+            return
+        try:
+            os.write(self.cmd_fd, payload.encode("utf-8"))
+        except OSError as e:
+            log.warning("Failed writing to cliairplay cmdpipe: %s", e)
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_task and not self._idle_task.done():
+            self._idle_task.cancel()
+        self._idle_task = None
+
+    def _arm_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+
+        async def _wait_idle() -> None:
+            await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
+            if not self.want_playing and self.proc and self.proc.returncode is None:
+                log.info("Speaker idle for %.0fs; releasing AirPlay session", IDLE_DISCONNECT_SECONDS)
+                await self.disconnect()
+
+        self._idle_task = asyncio.create_task(_wait_idle())
+
+    def _schedule_anchor_start(self) -> None:
+        if self._start_task and not self._start_task.done():
+            return
+        gen = self._generation
+        self._start_task = asyncio.create_task(self._ensure_started(gen))
+
+    async def _spawn_cliairplay(self) -> bool:
+        await self._cleanup_proc()
+        if self.cmd_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.cmd_fd)
+            self.cmd_fd = None
+        if CMD_FIFO_PATH.exists():
+            CMD_FIFO_PATH.unlink()
+        os.mkfifo(CMD_FIFO_PATH, 0o600)
+        self.cmd_fd = os.open(str(CMD_FIFO_PATH), os.O_RDWR | os.O_NONBLOCK)
+
+        cfg_jbl_ip = self.orch.net.config.get("jbl_ip", DEFAULT_JBL_IP)
+        lan_ip, _ = get_lan_ip_and_iface(cfg_jbl_ip)
+        self.jbl_ip = await resolve_jbl_ip(cfg_jbl_ip, lan_ip)
+
+        self.connected_ev.clear()
+        self.clock_ready_ev.clear()
+        self.audio_ready_ev.clear()
+        self.flushed_ev.clear()
+        self.state = "CONNECTING"
+        self.last_error = None
+
+        args = [
+            str(CLIAIRPLAY_BIN),
+            "--protocol", "airplay2",
+            "--ap2-native",
+            "--ptp",
+            "--buffered",
+            "--latency", "500",
+            "--port", str(DEFAULT_JBL_PORT),
+            "--if", lan_ip,
+            "--volume", str(max(0, min(100, self.volume))),
+            "--client-name", "Spotify Shared",
+            "--txt", JBL_AIRPLAY_TXT,
+            "--cmdpipe", str(CMD_FIFO_PATH),
+            self.jbl_ip,
+        ]
+        log.info("Connecting AirPlay 2 (PTP + Buffered) to JBL at %s:%d via %s", self.jbl_ip, DEFAULT_JBL_PORT, lan_ip)
+        self.proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._reader_tasks = [
+            asyncio.create_task(self._read_stream(self.proc.stdout, "OUT")),
+            asyncio.create_task(self._read_stream(self.proc.stderr, "ERR")),
+            asyncio.create_task(self._watch_exit(self.proc)),
+        ]
+
+        try:
+            await asyncio.wait_for(self.connected_ev.wait(), timeout=5.0)
+        except TimeoutError:
+            self.last_error = f"连接音响 AirPlay 超时 ({self.jbl_ip})"
+            log.error(self.last_error)
+            await self._cleanup_proc()
+            return False
+
+        # Wait for PTP clock servo readiness (~1.2-1.6s on cold connect)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.clock_ready_ev.wait(), timeout=2.2)
+
+        self.state = "READY"
+        await self.orch.broadcast_bridge_state()
+        return True
+
+    async def _read_stream(self, stream: asyncio.StreamReader | None, tag: str) -> None:
+        if stream is None:
+            return
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="ignore").strip()
+            if not line:
+                continue
+            if "[STATUS]" in line or "[ERROR]" in line or "[EVENT]" in line:
+                log.info("[cliairplay %s] %s", tag, line)
+            if "[STATUS] connected" in line:
+                self.connected_ev.set()
+            elif "[STATUS] clock_ready" in line and "state=ready" in line:
+                self.clock_ready_ev.set()
+            elif "[STATUS] audio " in line:
+                self.audio_ready_ev.set()
+            elif "[STATUS] flushed" in line:
+                self.flushed_ev.set()
+            elif "[STATUS] receiver_closed" in line:
+                log.info("JBL Authentics 200 took over AirPlay session externally")
+                if self.want_playing:
+                    self.want_playing = False
+                    asyncio.create_task(self.orch.pause_librespot_quietly())
+            elif "[ERROR]" in line:
+                self.last_error = line
+
+    async def _watch_exit(self, proc: asyncio.subprocess.Process) -> None:
+        rc = await proc.wait()
+        if self.proc is proc:
+            log.info("cliairplay exited with code %s", rc)
+            self.state = "DISCONNECTED"
+            self.proc = None
+            await self.orch.broadcast_bridge_state()
+
+    async def _cleanup_proc(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.state = "DISCONNECTED"
+        if proc is not None and proc.returncode is None:
+            self._send_cmd("ACTION=STOP\n")
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.2)
+            except TimeoutError:
+                proc.terminate()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                if proc.returncode is None:
+                    proc.kill()
+        for t in self._reader_tasks:
+            t.cancel()
+        self._reader_tasks.clear()
+
+    def _push_metadata_cmd(self) -> str:
+        m = self.current_meta
+        if not m:
+            return ""
+        clean = lambda s: str(s or "").replace("\n", " ").replace("\r", " ").strip()
+        title = clean(m.get("name"))
+        artists = m.get("artist_names") or []
+        artist = clean(", ".join(artists) if isinstance(artists, list) else artists)
+        album = clean(m.get("album_name"))
+        dur_s = int((m.get("duration") or 0) // 1000)
+        pos_s = int((m.get("position") or 0) // 1000)
+        lines = []
+        if title:
+            lines.append(f"TITLE={title}")
+        if artist:
+            lines.append(f"ARTIST={artist}")
+        if album:
+            lines.append(f"ALBUM={album}")
+        if dur_s > 0:
+            lines.append(f"DURATION={dur_s}")
+            lines.append(f"PROGRESS={pos_s}")
+        if lines:
+            lines.append("ACTION=SENDMETA")
+            return "\n".join(lines) + "\n"
+        return ""
+
+    async def _ensure_started(self, gen: int) -> None:
+        async with self._op_lock:
+            if gen != self._generation or not self.want_playing:
+                return
+            if self.proc is None or self.proc.returncode is not None:
+                ok = await self._spawn_cliairplay()
+                if not ok or gen != self._generation or not self.want_playing:
+                    return
+
+            if self.state in ("STANDBY", "READY") and self.proc and self.proc.stdin:
+                self.audio_ready_ev.clear()
+                if self._prebuffer:
+                    self.proc.stdin.write(bytes(self._prebuffer))
+                    self._bytes_fed_since_flush += len(self._prebuffer)
+                    self._prebuffer.clear()
+
+                # Wait briefly until first audio frames reach cliairplay
+                t0 = time.monotonic()
+                while self._bytes_fed_since_flush < 4096 and (time.monotonic() - t0) < 1.2:
+                    if gen != self._generation or not self.want_playing:
+                        return
+                    await asyncio.sleep(0.02)
+
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.audio_ready_ev.wait(), timeout=0.18)
+
+                if gen != self._generation or not self.want_playing:
+                    return
+
+                self.state = "STREAMING"
+                meta_cmd = self._push_metadata_cmd()
+                self._send_cmd(f"{meta_cmd}VOLUME={self.volume}\nSTART_UNIX_MS=0\nACTION=START\n")
+                await self.orch.broadcast_bridge_state()
+
+    def on_buffering(self) -> None:
+        self._cancel_idle_timer()
+        self.is_buffering = True
+        self.want_playing = True
+        self._trim_silence_until = time.monotonic() + 2.5
+        if self.state == "DISCONNECTED":
+            self._schedule_anchor_start()
+
+    async def on_track_transition_or_seek(self, *, buffering: bool = False) -> None:
+        """Warm hardware FLUSHBUFFERED on track skip, new play command, or seek."""
+        self._cancel_idle_timer()
+        self._generation += 1
+        gen = self._generation
+        self.want_playing = True
+        self.is_buffering = buffering
+        self._trim_silence_until = time.monotonic() + 2.5
+        self._burst_budget = 3528 * 3
+        self._bytes_fed_since_flush = 0
+        self._drain_pcm_fifo_aligned()
+        self._prebuffer.clear()
+
+        async with self._op_lock:
+            if gen != self._generation:
+                return
+            if self.proc is None or self.proc.returncode is not None:
+                # Cold connect path
+                self._schedule_anchor_start()
+                return
+
+            # Warm flush path: hold incoming new PCM in _prebuffer until cliairplay confirms [STATUS] flushed
+            self.state = "FLUSHING"
+            self.flushed_ev.clear()
+            self.audio_ready_ev.clear()
+            self._send_cmd("ACTION=FLUSH\n")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.flushed_ev.wait(), timeout=0.18)
+
+            if gen != self._generation:
+                return
+
+            self.state = "READY"
+            if self._prebuffer and self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
+                if self._write_pcm_safe(bytes(self._prebuffer)):
+                    self._bytes_fed_since_flush += len(self._prebuffer)
+                self._prebuffer.clear()
+
+        self._schedule_anchor_start()
+
+    async def on_playing(self) -> None:
+        self._cancel_idle_timer()
+        self.is_buffering = False
+        self.want_playing = True
+        self._trim_silence_until = max(self._trim_silence_until, time.monotonic() + 0.35)
+        if self.state != "STREAMING":
+            self._schedule_anchor_start()
+
+    async def on_paused_or_stopped(self) -> None:
+        self._generation += 1
+        self.want_playing = False
+        self.is_buffering = False
+        self._bytes_fed_since_flush = 0
+        self._drain_pcm_fifo_aligned()
+        self._prebuffer.clear()
+
+        async with self._op_lock:
+            if self.proc and self.proc.returncode is None and self.state in ("STREAMING", "READY", "FLUSHING"):
+                self.state = "STANDBY"
+                self._send_cmd("ACTION=FLUSH\nSTANDBY_TIMEOUT_MS=600000\nACTION=STANDBY\n")
+                self._arm_idle_timer()
+                await self.orch.broadcast_bridge_state()
+
+    @staticmethod
+    def _load_saved_volume() -> int:
+        with contextlib.suppress(Exception):
+            if VOLUME_STATE_PATH.exists():
+                v = int(json.loads(VOLUME_STATE_PATH.read_text(encoding='utf-8')).get('volume', 0))
+                return max(0, min(100, v))
+        return 0
+
+    async def set_volume(self, vol_0_100: int) -> None:
+        self.volume = max(0, min(100, int(vol_0_100)))
+        with contextlib.suppress(Exception):
+            VOLUME_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            VOLUME_STATE_PATH.write_text(json.dumps({'volume': self.volume}), encoding='utf-8')
+        if self.proc and self.proc.returncode is None:
+            self._send_cmd(f"VOLUME={self.volume}\n")
+        await self.orch.broadcast_bridge_state()
+
+    def update_metadata(self, meta: dict[str, Any]) -> None:
+        self.current_meta = meta
+        if self.state == "STREAMING" and self.proc and self.proc.returncode is None:
+            cmd = self._push_metadata_cmd()
+            if cmd:
+                self._send_cmd(cmd)
+
+    async def disconnect(self) -> None:
+        self._cancel_idle_timer()
+        self._generation += 1
+        self.want_playing = False
+        async with self._op_lock:
+            await self._cleanup_proc()
+        await self.orch.broadcast_bridge_state()
+
+
+def _is_opaque_spotify_uid(val: str | None) -> bool:
+    if not val:
+        return False
+    return bool(re.fullmatch(r"(21|31)[a-z0-9]{18,}", val.strip(), flags=re.IGNORECASE))
+
+
+def _strip_html(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = re.sub(r"<[^>]+>", "", raw)
+    return html.unescape(cleaned).strip()
+
+
+def _pick_best_image(sources: list[dict[str, Any]] | None, target: int = 320) -> str:
+    if not sources:
+        return ""
+    valid = [s for s in sources if isinstance(s, dict) and s.get("url")]
+    if not valid:
+        return ""
+
+    def _score(s: dict[str, Any]) -> tuple[int, int]:
+        w = s.get("width") or s.get("height") or 0
+        if not isinstance(w, int) or w <= 0:
+            return (1, 0)
+        if 200 <= w <= 640:
+            return (0, abs(w - target))
+        return (2, abs(w - target))
+
+    valid.sort(key=_score)
+    return str(valid[0]["url"])
+
+
+def _discover_local_home_hash() -> str | None:
+    """Optional passive fallback if Spotify rotates Pathfinder persistedQuery hash in a future update."""
+    snap = Path(
+        "/Applications/Spotify.app/Contents/Frameworks/"
+        "Chromium Embedded Framework.framework/Resources/v8_context_snapshot.arm64.bin"
+    )
+    if not snap.exists():
+        return None
+    with contextlib.suppress(Exception):
+        data = snap.read_bytes()
+        pat = '"home","query","'.encode("utf-16le")
+        idx = data.find(pat)
+        if idx != -1:
+            hex_raw = data[idx + len(pat) : idx + len(pat) + 128].decode("utf-16le", errors="ignore")
+            if re.fullmatch(r"[0-9a-f]{64}", hex_raw):
+                return hex_raw
+    return None
+
+
+def _normalize_home_item(item_obj: dict[str, Any]) -> dict[str, Any] | None:
+    content = item_obj.get("content") or {}
+    cdata = content.get("data") or {}
+    if not isinstance(cdata, dict):
+        return None
+    dt = cdata.get("__typename") or ""
+    if dt in ("", "NotFound", "RestrictedContent", "GenericError"):
+        return None
+
+    uri = str(item_obj.get("uri") or cdata.get("uri") or "").strip()
+    if not uri:
+        return None
+
+    name = ""
+    subtitle = ""
+    image_url = ""
+    color = ""
+    kind = "playlist"
+    is_round = False
+    playable_direct = False
+
+    if dt == "Playlist":
+        kind = "playlist"
+        name = str(cdata.get("name") or "").strip()
+        img_items = ((cdata.get("images") or {}).get("items")) or []
+        if img_items and isinstance(img_items[0], dict):
+            image_url = _pick_best_image(img_items[0].get("sources"))
+            color = str(
+                (((img_items[0].get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or ""
+            )
+        if not image_url:
+            for attr in cdata.get("attributes") or []:
+                if isinstance(attr, dict) and attr.get("key") == "image_url" and attr.get("value"):
+                    image_url = str(attr["value"])
+                    break
+        desc = _strip_html(cdata.get("description"))
+        owner = str((((cdata.get("ownerV2") or {}).get("data")) or {}).get("name") or "").strip()
+        if _is_opaque_spotify_uid(owner):
+            owner = ""
+        subtitle = desc or (f"歌单 · {owner}" if owner else "歌单")
+
+    elif dt == "Album":
+        kind = "album"
+        name = str(cdata.get("name") or "").strip()
+        cover = cdata.get("coverArt") or {}
+        image_url = _pick_best_image(cover.get("sources"))
+        color = str((((cover.get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or "")
+        artists = [
+            str(((a.get("profile") or {}).get("name")) or "").strip()
+            for a in ((cdata.get("artists") or {}).get("items") or [])
+            if isinstance(a, dict)
+        ]
+        artists = [a for a in artists if a]
+        subtitle = "、".join(artists) if artists else "专辑"
+
+    elif dt == "Artist":
+        kind = "artist"
+        is_round = True
+        name = str(((cdata.get("profile") or {}).get("name")) or cdata.get("name") or "").strip()
+        avatar = ((cdata.get("visuals") or {}).get("avatarImage")) or {}
+        image_url = _pick_best_image(avatar.get("sources"))
+        color = str((((avatar.get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or "")
+        subtitle = "艺人"
+
+    elif dt in ("Episode", "Chapter"):
+        kind = "episode"
+        playable_direct = True
+        name = str(cdata.get("name") or "").strip()
+        pod_data = ((cdata.get("podcastV2") or {}).get("data")) or {}
+        cover = cdata.get("coverArt") or pod_data.get("coverArt") or {}
+        image_url = _pick_best_image(cover.get("sources"))
+        color = str((((cover.get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or "")
+        pod_name = str(pod_data.get("name") or "").strip()
+        subtitle = pod_name or _strip_html(cdata.get("description")) or "播客单集"
+
+    elif dt in ("Podcast", "AudioShow"):
+        kind = "show"
+        playable_direct = True
+        name = str(cdata.get("name") or "").strip()
+        cover = cdata.get("coverArt") or {}
+        image_url = _pick_best_image(cover.get("sources"))
+        color = str((((cover.get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or "")
+        pub = str(((cdata.get("publisher") or {}).get("name")) or "").strip()
+        subtitle = pub or _strip_html(cdata.get("description")) or "播客"
+
+    elif dt == "Track":
+        kind = "track"
+        playable_direct = True
+        name = str(cdata.get("name") or "").strip()
+        album = cdata.get("albumOfTrack") or {}
+        cover = album.get("coverArt") or cdata.get("coverArt") or {}
+        image_url = _pick_best_image(cover.get("sources"))
+        color = str((((cover.get("extractedColors") or {}).get("colorDark")) or {}).get("hex") or "")
+        artists = [
+            str(((a.get("profile") or {}).get("name")) or "").strip()
+            for a in ((cdata.get("artists") or {}).get("items") or [])
+            if isinstance(a, dict)
+        ]
+        artists = [a for a in artists if a]
+        subtitle = "、".join(artists) if artists else "单曲"
+
+    else:
+        return None
+
+    if not name:
+        return None
+
+    return {
+        "uri": uri,
+        "name": name,
+        "subtitle": subtitle,
+        "image_url": image_url,
+        "color": color,
+        "type": kind,
+        "is_round": is_round,
+        "playable_direct": playable_direct,
+    }
+
+
+class Orchestrator:
+    """Supervises go-librespot, AirPlayBridge, Pathfinder recommendations, and WebSocket clients."""
+
+    def __init__(self) -> None:
+        self.net = NetworkManager()
+        self.bridge = AirPlayBridge(self)
+        self.soloist = SoloistEngine(
+            data_dir=DATA_DIR,
+            run_dir=RUN_DIR,
+            pcm_fifo_path=PCM_FIFO_PATH,
+            get_proxy_cb=lambda: self.net.effective_proxy_url,
+            on_state_change_cb=self.broadcast_bridge_state,
+            bridge=self.bridge,
+            on_auto_advance_cb=self._on_soloist_auto_advance,
+        )
+        self.catalog = SpotifyCatalogClient(
+            state_file=LIBRESPOT_DIR / 'state.json',
+            bak_file=LIBRESPOT_DIR / 'state.json.bak',
+            cache_file=DATA_DIR / 'track_meta_cache.json',
+            get_proxy_cb=lambda: self.net.effective_proxy_url,
+        )
+        self.tls = CloudflareAcmeTlsManager(
+            data_dir=DATA_DIR,
+            get_proxy_cb=lambda: self.net.effective_proxy_url,
+        )
+        self.https_bound: bool = False
+        self._force_pairing_mode: bool = False
+        self.librespot_proc: asyncio.subprocess.Process | None = None
+        self.http_session: aiohttp.ClientSession | None = None
+        self.ws_clients: set[web.WebSocketResponse] = set()
+        self.shutting_down: bool = False
+        self._fast_restart: bool = False
+        self._active_librespot_proxy: str | None = None
+        self._sup_tasks: list[asyncio.Task[None]] = []
+        self._catalog_username: str = ""
+        self._auth_code: dict[str, Any] | None = None
+        self.display_name: str = ""
+        self.avatar_url: str = ""
+        self._profile_synced_at: float = 0.0
+        self._profile_lock = asyncio.Lock()
+        self.custom_queue: list[dict[str, Any]] = []
+        self.skipped_context_uris: list[str] = []
+        self._resume_context: tuple[str, str] | None = None
+        self.wifi_share: dict[str, Any] = {
+            "ssid": "",
+            "password": "",
+            "security": "WPA",
+            "hidden": False,
+            "hide_plain_pwd": False,
+        }
+        self._net_health: dict[str, Any] = self._initial_net_health()
+        self._net_probe_lock = asyncio.Lock()
+        self._load_persistent_aux_state()
+        self._home_query_hash: str = DEFAULT_HOME_QUERY_HASH
+        self._home_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._home_fetch_lock = asyncio.Lock()
+        self._home_backoff_until: float = 0.0
+        self._token_lock = asyncio.Lock()
+        self._cached_token: str = ""
+        self._cached_token_exp: float = 0.0
+
+    @staticmethod
+    def _is_valid_state_obj(obj: Any) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        creds = obj.get("credentials")
+        if not isinstance(creds, dict):
+            return False
+        return (
+            bool(obj.get("device_id"))
+            and bool(creds.get("username"))
+            and len(str(creds.get("data") or "")) >= 64
+        )
+
+    def sync_credential_backup(self) -> None:
+        """
+        Ensure permanent Spotify Connect `stored_credentials` in state.json are backed up
+        atomically (0600) and automatically restored if an abrupt power loss ever corrupts state.json.
+        """
+        LIBRESPOT_DIR.mkdir(parents=True, exist_ok=True)
+        state_file = LIBRESPOT_DIR / "state.json"
+        bak_file = LIBRESPOT_DIR / "state.json.bak"
+
+        cur_obj = None
+        if state_file.exists():
+            with contextlib.suppress(Exception):
+                cur_obj = json.loads(state_file.read_text(encoding="utf-8"))
+
+        if self._is_valid_state_obj(cur_obj):
+            raw_bytes = state_file.read_bytes()
+            need_bak = True
+            if bak_file.exists():
+                with contextlib.suppress(Exception):
+                    if bak_file.read_bytes() == raw_bytes:
+                        need_bak = False
+            if need_bak:
+                tmp_bak = LIBRESPOT_DIR / "state.json.bak.tmp"
+                fd = os.open(str(tmp_bak), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, raw_bytes)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp_bak, bak_file)
+                log.info("Backed up permanent Spotify device credentials to state.json.bak")
+            return
+
+        # state.json missing or lacks credentials — check if backup holds valid permanent credentials
+        if bak_file.exists():
+            with contextlib.suppress(Exception):
+                bak_obj = json.loads(bak_file.read_text(encoding="utf-8"))
+                if self._is_valid_state_obj(bak_obj):
+                    raw_bak = bak_file.read_bytes()
+                    tmp_st = LIBRESPOT_DIR / "state.json.tmp"
+                    fd = os.open(str(tmp_st), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, raw_bak)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp_st, state_file)
+                    log.warning("Restored permanent Spotify credentials from state.json.bak!")
+
+    def write_librespot_config(self) -> None:
+        """Configure go-librespot purely as a silent catalog/search/Pathfinder metadata sidecar."""
+        LIBRESPOT_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cfg_path = LIBRESPOT_DIR / "config.yml"
+
+        cfg = {
+            "log_level": "info",
+            "device_name": "JBL Catalog Sidecar",
+            "device_type": "computer",
+            "audio_backend": "pipe",
+            "audio_output_pipe": "/dev/null",
+            "audio_output_pipe_format": "s16le",
+            "audio_output_pipe_wait_for_reader": False,
+            "bitrate": 320,
+            "flac_enabled": False,
+            "external_volume": True,
+            "volume_steps": 100,
+            "initial_volume": 50,
+            "prefer_firewall_friendly_ports": True,
+            "zeroconf_enabled": False,
+            "credentials": {
+                "type": "device_auth",
+            },
+            "cache": {
+                "enabled": True,
+                "dir": str(CACHE_DIR),
+                "size_limit": "256MB",
+            },
+            "metadata": {
+                "enabled": True,
+                "context_sweep": True,
+                "max_tracks": 200,
+            },
+            "search": {
+                "enabled": True,
+            },
+            "server": {
+                "enabled": True,
+                "address": "127.0.0.1",
+                "port": 3678,
+                "image_size": "large",
+            },
+        }
+        cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+
+    @staticmethod
+    def _cleanup_orphan_binaries() -> None:
+        """Clean up any leftover child binaries from an unclean crash before binding ports/FIFOs."""
+        for pat in (str(GO_LIBRESPOT_BIN), str(CLIAIRPLAY_BIN), "soloist-bin/soloist", "pulse/pulse.pa"):
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["pkill", "-f", pat],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                )
+
+    async def start(self) -> None:
+        await asyncio.to_thread(self._cleanup_orphan_binaries)
+        await asyncio.to_thread(self.net.apply_routing_and_proxy_sync)
+        self.sync_credential_backup()
+        self.bridge.setup_fifos()
+        self.write_librespot_config()
+        self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=14))
+        await self.soloist.start()
+        self._sup_tasks = [
+            asyncio.create_task(self._supervise_librespot()),
+            asyncio.create_task(self._poll_auth_and_status()),
+            asyncio.create_task(self._watch_network_health()),
+        ]
+
+    async def stop(self) -> None:
+        self.shutting_down = True
+        for t in self._sup_tasks:
+            t.cancel()
+        await self.bridge.disconnect()
+        await self.soloist.stop()
+        await self._stop_librespot()
+        await self.catalog.close()
+        self.bridge.close_fifos()
+        for ws in list(self.ws_clients):
+            with contextlib.suppress(Exception):
+                await ws.close()
+        await self.tls.stop()
+        if self.http_session:
+            await self.http_session.close()
+
+    async def _stop_librespot(self) -> None:
+        p = self.librespot_proc
+        self.librespot_proc = None
+        if p and p.returncode is None:
+            p.terminate()
+            try:
+                await asyncio.wait_for(p.wait(), timeout=2.5)
+            except TimeoutError:
+                p.kill()
+
+    async def restart_librespot(self, *, force_pairing: bool = False) -> None:
+        self._cached_token = ""
+        self._cached_token_exp = 0.0
+        self.catalog.invalidate_tokens()
+        self.sync_credential_backup()
+        if force_pairing:
+            self._force_pairing_mode = True
+            self.write_librespot_config()
+        self._fast_restart = True
+        await self._stop_librespot()
+
+    async def restart_librespot_and_wait(self, timeout: float = 5.5, *, force_pairing: bool = False) -> bool:
+        await self.restart_librespot(force_pairing=force_pairing)
+        if not force_pairing and self.catalog.read_stored_credentials() is not None:
+            await self.refresh_status()
+            return True
+        await asyncio.sleep(0.25)
+        if not self.http_session:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with contextlib.suppress(Exception):
+                async with self.http_session.get(f"{LIBRESPOT_API}/status") as r:
+                    if r.status == 200:
+                        await self.refresh_status()
+                        return True
+            await asyncio.sleep(0.18)
+        await self.refresh_status()
+        return False
+
+    def _mode_short_label(self, cfg: dict[str, Any] | None = None) -> str:
+        c = cfg or self.net.config
+        pm = str(c.get("proxy_mode") or "none").lower()
+        if pm == "socks5":
+            return "SOCKS5"
+        if pm == "http":
+            return "HTTP"
+        if pm == "https":
+            return "HTTPS"
+        dgw = str(c.get("default_gateway") or HOST_ROUTER_IP)
+        if dgw and dgw != HOST_ROUTER_IP:
+            return "Surge网关" if dgw == "10.11.30.131" else "自定义网关"
+        return "直连"
+
+    def _initial_net_health(self) -> dict[str, Any]:
+        lbl = self._mode_short_label()
+        return {
+            "state": "checking",
+            "mode_label": lbl,
+            "badge_text": f"{lbl} 检测中",
+            "spotify_ok": None,
+            "spotify_ms": None,
+            "proxy_ok": None,
+            "checked_at": 0,
+            "detail": "正在检测当前代理与 Spotify 连通性...",
+        }
+
+    async def probe_and_update_net_health(self, *, broadcast: bool = True) -> dict[str, Any]:
+        async with self._net_probe_lock:
+            proxy_changed, eff = await asyncio.to_thread(self.net.apply_routing_and_proxy_sync)
+            if proxy_changed and eff != self._active_librespot_proxy and not self.bridge.want_playing:
+                log.info("Proxy health changed (%s -> %s) while idle; reloading go-librespot",
+                         self._active_librespot_proxy, eff)
+                asyncio.create_task(self.restart_librespot())
+
+            cfg = self.net.config
+            mode_lbl = self._mode_short_label(cfg)
+            proxy_degraded = self.net.proxy_degraded
+            gw_degraded = self.net.gateway_degraded
+
+            spotify_ok = False
+            spotify_ms: int | None = None
+            detail = ""
+            t0 = time.monotonic()
+            try:
+                if eff and ProxyConnector is not None and eff.startswith("socks"):
+                    conn = ProxyConnector.from_url(eff, rdns=True)
+                    async with aiohttp.ClientSession(
+                        connector=conn, timeout=aiohttp.ClientTimeout(total=5.5)
+                    ) as sess:
+                        async with sess.get("https://apresolve.spotify.com/?type=accesspoint") as r:
+                            spotify_ok = r.status == 200
+                            detail = f"HTTP {r.status}"
+                else:
+                    hp = eff if (eff and eff.startswith(("http://", "https://"))) else None
+                    if self.http_session is not None:
+                        async with self.http_session.get(
+                            "https://apresolve.spotify.com/?type=accesspoint",
+                            proxy=hp,
+                            timeout=aiohttp.ClientTimeout(total=5.5),
+                        ) as r:
+                            spotify_ok = r.status == 200
+                            detail = f"HTTP {r.status}"
+                spotify_ms = round((time.monotonic() - t0) * 1000)
+            except Exception as exc:
+                spotify_ms = round((time.monotonic() - t0) * 1000)
+                detail = str(exc)
+
+            if spotify_ok and not proxy_degraded and not gw_degraded:
+                st = "ok"
+                badge = f"{mode_lbl} 已连通"
+            elif spotify_ok and (proxy_degraded or gw_degraded):
+                st = "fallback"
+                badge = f"{mode_lbl}离线 · 直连中"
+            else:
+                st = "down"
+                badge = f"{mode_lbl} 未连通"
+
+            prev_sig = (self._net_health.get("state"), self._net_health.get("badge_text"))
+            self._net_health = {
+                "state": st,
+                "mode_label": mode_lbl,
+                "badge_text": badge,
+                "spotify_ok": spotify_ok,
+                "spotify_ms": spotify_ms,
+                "proxy_ok": (not proxy_degraded) if cfg.get("proxy_mode", "none") != "none" else None,
+                "checked_at": int(time.time()),
+                "detail": detail,
+            }
+            new_sig = (st, badge)
+            if broadcast and (proxy_changed or prev_sig != new_sig or prev_sig[0] == "checking"):
+                await self.broadcast_bridge_state()
+            return self._net_health
+
+    async def _watch_network_health(self) -> None:
+        """Dynamic live health monitor for topbar connectivity pill + automatic offline failover."""
+        await asyncio.sleep(1.0)
+        while not self.shutting_down:
+            with contextlib.suppress(Exception):
+                await self.probe_and_update_net_health(broadcast=True)
+            await asyncio.sleep(20.0)
+
+    async def _supervise_librespot(self) -> None:
+        """
+        Headless credential-only mode:
+        When permanent `stored_credentials` already exist in `state.json`, NEVER run `go-librespot`
+        so `JBL Catalog Sidecar` never registers in Spotify Connect (`0` extra Connect devices!).
+        Only run `go-librespot` transiently if `state.json` is empty or explicit re-pairing is requested,
+        and shut it down immediately (`SIGTERM` -> `connect/logout`) once credentials are saved.
+        """
+        while not self.shutting_down:
+            self.sync_credential_backup()
+            if not self._force_pairing_mode and self.catalog.read_stored_credentials() is not None:
+                await asyncio.sleep(3.0)
+                continue
+
+            self.write_librespot_config()
+            _, eff_proxy = await asyncio.to_thread(self.net.apply_routing_and_proxy_sync)
+            self._active_librespot_proxy = eff_proxy
+            env = os.environ.copy()
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                env.pop(k, None)
+            if eff_proxy:
+                env["HTTP_PROXY"] = eff_proxy
+                env["HTTPS_PROXY"] = eff_proxy
+                env["ALL_PROXY"] = eff_proxy
+                env["NO_PROXY"] = "127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,172.16.0.0/12,*.local"
+            log.info("Starting temporary go-librespot OAuth pairing helper...")
+
+            self.librespot_proc = await asyncio.create_subprocess_exec(
+                str(GO_LIBRESPOT_BIN),
+                "--config_dir", str(LIBRESPOT_DIR),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            proc = self.librespot_proc
+
+            async def _log_ls() -> None:
+                assert proc.stdout is not None
+                while True:
+                    ln = await proc.stdout.readline()
+                    if not ln:
+                        break
+                    txt = ln.decode(errors="ignore").strip()
+                    if txt:
+                        log.info("[go-librespot-pairing] %s", txt)
+
+            log_task = asyncio.create_task(_log_ls())
+            rc = await proc.wait()
+            log_task.cancel()
+            if self.shutting_down:
+                break
+            await asyncio.sleep(0.5 if self._fast_restart else 1.5)
+            self._fast_restart = False
+
+    async def _poll_auth_and_status(self) -> None:
+        while not self.shutting_down:
+            await self.refresh_status()
+            await asyncio.sleep(4.0)
+
+    async def refresh_status(self) -> None:
+        auth_code = None
+        cat_user = ""
+        creds = self.catalog.read_stored_credentials()
+        if creds is not None and not self._force_pairing_mode:
+            cat_user = creds[1]
+            self.sync_credential_backup()
+            if self.librespot_proc is not None and self.librespot_proc.returncode is None:
+                log.info("Credentials verified; shutting down pairing helper so Connect stays clean")
+                await self._stop_librespot()
+        elif self.http_session is not None:
+            try:
+                async with self.http_session.get(f"{LIBRESPOT_API}/status") as r:
+                    if r.status == 200:
+                        st_obj = await r.json()
+                        cat_user = str(st_obj.get("username") or "")
+                        if cat_user:
+                            self._force_pairing_mode = False
+                            self.sync_credential_backup()
+                            await self._stop_librespot()
+            except Exception:
+                pass
+
+            if not cat_user:
+                with contextlib.suppress(Exception):
+                    async with self.http_session.get(f"{LIBRESPOT_API}/auth/code") as r:
+                        if r.status == 200:
+                            auth_code = await r.json()
+
+        changed = (cat_user != self._catalog_username) or (auth_code != self._auth_code)
+        self._catalog_username = cat_user
+        self._auth_code = auth_code
+        if cat_user and (not self.avatar_url or not self.display_name or (time.monotonic() - self._profile_synced_at) > 21600):
+            asyncio.create_task(self.sync_user_profile())
+        if changed:
+            await self.broadcast(self.snapshot_payload())
+
+
+    @staticmethod
+    def _save_json_atomic(target: Path, data: Any, mode: int = 0o600) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+
+    def _load_persistent_aux_state(self) -> None:
+        if PROFILE_CACHE_PATH.exists():
+            with contextlib.suppress(Exception):
+                obj = json.loads(PROFILE_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    dn = str(obj.get("display_name") or "").strip()
+                    if dn and not _is_opaque_spotify_uid(dn):
+                        self.display_name = dn
+                    av = str(obj.get("avatar_url") or "").strip()
+                    if av.startswith(("https://", "http://")):
+                        self.avatar_url = av
+
+        if SHARED_QUEUE_PATH.exists():
+            with contextlib.suppress(Exception):
+                qobj = json.loads(SHARED_QUEUE_PATH.read_text(encoding="utf-8"))
+                if isinstance(qobj, list):
+                    valid_q: list[dict[str, Any]] = []
+                    for it in qobj[:100]:
+                        if isinstance(it, dict) and str(it.get("uri") or "").startswith("spotify:track:"):
+                            valid_q.append({
+                                "qid": str(it.get("qid") or uuid.uuid4().hex[:10]),
+                                "uri": str(it["uri"]),
+                                "provider": "queue",
+                                "track": it.get("track") if isinstance(it.get("track"), dict) else {"uri": str(it["uri"]), "name": "未知曲目", "artist_names": []},
+                            })
+                    self.custom_queue = valid_q
+
+        if WIFI_SHARE_PATH.exists():
+            with contextlib.suppress(Exception):
+                wobj = json.loads(WIFI_SHARE_PATH.read_text(encoding="utf-8"))
+                if isinstance(wobj, dict):
+                    sec = str(wobj.get("security") or "WPA").upper()
+                    if sec not in ("WPA", "WEP", "NOPASS"):
+                        sec = "WPA"
+                    self.wifi_share = {
+                        "ssid": str(wobj.get("ssid") or "").strip()[:64],
+                        "password": str(wobj.get("password") or "")[:128],
+                        "security": sec,
+                        "hidden": bool(wobj.get("hidden", False)),
+                        "hide_plain_pwd": bool(wobj.get("hide_plain_pwd", False)),
+                    }
+
+    def _save_shared_queue(self) -> None:
+        with contextlib.suppress(Exception):
+            self._save_json_atomic(SHARED_QUEUE_PATH, self.custom_queue[:100], mode=0o600)
+
+    async def sync_user_profile(self, *, force: bool = False) -> None:
+        if not self._catalog_username:
+            return
+        async with self._profile_lock:
+            now = time.monotonic()
+            if not force and self._profile_synced_at > 0 and (now - self._profile_synced_at) < 300:
+                return
+            token = await self.get_cached_access_token()
+            if not token:
+                return
+            url = f"https://spclient.wg.spotify.com/user-profile-view/v3/profile/{urllib.parse.quote(self._catalog_username)}"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "App-Platform": "WebPlayer",
+            }
+            eff = self.net.effective_proxy_url
+            try:
+                status_code = 0
+                raw_txt = ""
+                if eff and ProxyConnector is not None and eff.startswith("socks"):
+                    conn = ProxyConnector.from_url(eff, rdns=True)
+                    async with aiohttp.ClientSession(
+                        connector=conn, timeout=aiohttp.ClientTimeout(total=8)
+                    ) as sess:
+                        async with sess.get(url, headers=headers) as resp:
+                            status_code = resp.status
+                            raw_txt = await resp.text()
+                elif self.http_session is not None:
+                    hp = eff if (eff and eff.startswith(("http://", "https://"))) else None
+                    async with self.http_session.get(
+                        url, headers=headers, proxy=hp, timeout=aiohttp.ClientTimeout(total=8)
+                    ) as resp:
+                        status_code = resp.status
+                        raw_txt = await resp.text()
+                if status_code == 200 and raw_txt:
+                    data = json.loads(raw_txt)
+                    cand_name = str(data.get("name") or "").strip()
+                    cand_img = str(data.get("image_url") or "").strip()
+                    changed = False
+                    if cand_name and not _is_opaque_spotify_uid(cand_name) and cand_name != self.display_name:
+                        self.display_name = cand_name
+                        changed = True
+                    if cand_img.startswith(("https://", "http://")) and cand_img != self.avatar_url:
+                        self.avatar_url = cand_img
+                        changed = True
+                    self._profile_synced_at = time.monotonic()
+                    self._save_json_atomic(
+                        PROFILE_CACHE_PATH,
+                        {"display_name": self.display_name, "avatar_url": self.avatar_url, "updated_at": int(time.time())},
+                        mode=0o600,
+                    )
+                    if changed:
+                        await self.broadcast_bridge_state()
+            except Exception as exc:
+                log.debug("Profile avatar sync skipped: %s", exc)
+
+    # ============ SERVER-AUTHORITATIVE SHARED QUEUE ============
+    def get_combined_queue(self) -> dict[str, Any]:
+        cur_tr = self.soloist.current_track
+        cur = {"uri": cur_tr["uri"], "track": cur_tr} if cur_tr else None
+        out: list[dict[str, Any]] = []
+        for entry in self.custom_queue:
+            out.append({
+                "qid": entry["qid"],
+                "uri": entry["uri"],
+                "provider": "queue",
+                "track": entry["track"],
+            })
+
+        skip_budget: dict[str, int] = {}
+        for u in self.skipped_context_uris:
+            skip_budget[u] = skip_budget.get(u, 0) + 1
+
+        for idx, entry in enumerate(self.soloist.upcoming_queue):
+            u = str(entry.get("uri") or "")
+            if not u:
+                continue
+            if skip_budget.get(u, 0) > 0:
+                skip_budget[u] -= 1
+                continue
+            out.append({
+                "qid": f"ctx:{idx}:{u}",
+                "uri": u,
+                "provider": str(entry.get("provider") or "context"),
+                "track": entry.get("track"),
+            })
+        return {"track": cur, "next_tracks": out[:60]}
+
+    async def _resolve_track_meta(self, uri: str, hint: dict[str, Any] | None = None) -> dict[str, Any]:
+        if isinstance(hint, dict) and hint.get("name"):
+            artists = hint.get("artist_names")
+            if not isinstance(artists, list):
+                artists = [str(artists)] if artists else []
+            return {
+                "uri": uri,
+                "name": str(hint.get("name") or "未知曲目"),
+                "artist_names": [str(a) for a in artists if a],
+                "album_name": str(hint.get("album_name") or ""),
+                "album_cover_url": str(hint.get("album_cover_url") or ""),
+                "duration": int(hint.get("duration") or 0),
+            }
+        with contextlib.suppress(Exception):
+            tr = await self.catalog.fetch_single_track_meta(uri)
+            if tr and tr.get("name"):
+                return tr
+        return {
+            "uri": uri,
+            "name": uri.split(":")[-1],
+            "artist_names": [],
+            "album_name": "",
+            "album_cover_url": "",
+            "duration": 0,
+        }
+
+    async def queue_add(
+        self, uri: str, track_hint: dict[str, Any] | None = None, *, position: str = "end"
+    ) -> dict[str, Any]:
+        uri = uri.strip()
+        if not uri.startswith("spotify:track:"):
+            raise ValueError("仅支持将单曲加入播放队列")
+        meta = await self._resolve_track_meta(uri, track_hint)
+        item = {
+            "qid": uuid.uuid4().hex[:10],
+            "uri": uri,
+            "provider": "queue",
+            "track": meta,
+        }
+        if position == "next":
+            self.custom_queue.insert(0, item)
+        else:
+            self.custom_queue.append(item)
+        self._save_shared_queue()
+        await self.broadcast_bridge_state()
+        return self.get_combined_queue()
+
+    async def queue_remove(self, qid: str, uri: str = "") -> dict[str, Any]:
+        qid = qid.strip()
+        before = len(self.custom_queue)
+        if qid and not qid.startswith("ctx:"):
+            self.custom_queue = [it for it in self.custom_queue if it["qid"] != qid]
+            if len(self.custom_queue) != before:
+                self._save_shared_queue()
+                await self.broadcast_bridge_state()
+                return self.get_combined_queue()
+        # Context item deletion
+        target_uri = uri.strip()
+        if not target_uri and qid.startswith("ctx:"):
+            parts = qid.split(":", 2)
+            if len(parts) == 3:
+                target_uri = parts[2]
+        if target_uri:
+            self.skipped_context_uris.append(target_uri)
+            await self.broadcast_bridge_state()
+        return self.get_combined_queue()
+
+    async def queue_reorder(self, from_index: int, to_index: int) -> dict[str, Any]:
+        combined = self.get_combined_queue()["next_tracks"]
+        n = len(combined)
+        if n <= 1 or not (0 <= from_index < n) or not (0 <= to_index < n) or from_index == to_index:
+            return self.get_combined_queue()
+
+        # Pure custom_queue reorder fast-path
+        cq_len = len(self.custom_queue)
+        if from_index < cq_len and to_index < cq_len:
+            moved = self.custom_queue.pop(from_index)
+            self.custom_queue.insert(to_index, moved)
+            self._save_shared_queue()
+            await self.broadcast_bridge_state()
+            return self.get_combined_queue()
+
+        # Cross-boundary or context reorder: materialize prefix 0..max(from_index, to_index, cq_len-1) into custom_queue
+        bound = max(from_index, to_index, max(0, cq_len - 1))
+        prefix = list(combined[: bound + 1])
+        # Mark any newly promoted context tracks in skipped_context_uris so Soloist won't replay them later
+        for entry in prefix:
+            if str(entry.get("qid") or "").startswith("ctx:"):
+                self.skipped_context_uris.append(entry["uri"])
+        rel_moved = prefix.pop(from_index)
+        prefix.insert(to_index, rel_moved)
+
+        new_cq: list[dict[str, Any]] = []
+        for entry in prefix:
+            eqid = str(entry.get("qid") or "")
+            if not eqid or eqid.startswith("ctx:"):
+                eqid = uuid.uuid4().hex[:10]
+            new_cq.append({
+                "qid": eqid,
+                "uri": entry["uri"],
+                "provider": "queue",
+                "track": entry["track"],
+            })
+        self.custom_queue = new_cq
+        self._save_shared_queue()
+        await self.broadcast_bridge_state()
+        return self.get_combined_queue()
+
+    async def queue_clear(self, scope: str = "all") -> dict[str, Any]:
+        self.custom_queue.clear()
+        self._save_shared_queue()
+        if scope == "all":
+            for entry in self.soloist.upcoming_queue:
+                u = str(entry.get("uri") or "")
+                if u:
+                    self.skipped_context_uris.append(u)
+        await self.broadcast_bridge_state()
+        return self.get_combined_queue()
+
+    async def queue_jump(self, qid: str, uri: str = "") -> None:
+        if not self.soloist.is_configured:
+            raise RuntimeError("请先在页面上方填入你的 Spotify Soloist 官方 API Key 完成播放引擎激活")
+        combined = self.get_combined_queue()["next_tracks"]
+        target_idx = -1
+        for i, entry in enumerate(combined):
+            if (qid and entry["qid"] == qid) or (not qid and uri and entry["uri"] == uri):
+                target_idx = i
+                break
+        if target_idx == -1 and uri:
+            await self.soloist.cmd_play(uri=uri)
+            await self.broadcast_bridge_state()
+            return
+        if target_idx == -1:
+            return
+        chosen = combined[target_idx]
+        # Consume items 0..target_idx
+        for entry in combined[: target_idx + 1]:
+            eqid = str(entry.get("qid") or "")
+            if eqid.startswith("ctx:"):
+                self.skipped_context_uris.append(entry["uri"])
+            else:
+                self.custom_queue = [it for it in self.custom_queue if it["qid"] != eqid]
+        self._save_shared_queue()
+        await self.soloist.cmd_play(uri=chosen["uri"])
+        await self.broadcast_bridge_state()
+
+    async def player_play(self, uri: str = "", skip_to_uri: str = "") -> None:
+        if uri and not uri.startswith("spotify:track:"):
+            self.skipped_context_uris.clear()
+            self._resume_context = None
+        await self.soloist.cmd_play(uri=uri, skip_to_uri=skip_to_uri)
+
+    async def player_next(self, target_uri: str = "") -> None:
+        if target_uri:
+            await self.queue_jump("", target_uri)
+            return
+        if self.custom_queue:
+            nxt = self.custom_queue.pop(0)
+            self._save_shared_queue()
+            # Remember where context was if not already saved
+            if self._resume_context is None and self.soloist.context_uri and self.soloist.upcoming_queue:
+                for entry in self.soloist.upcoming_queue:
+                    u = str(entry.get("uri") or "")
+                    if u and u not in self.skipped_context_uris:
+                        self._resume_context = (self.soloist.context_uri, u)
+                        break
+            await self.soloist.cmd_play(uri=nxt["uri"])
+            await self.broadcast_bridge_state()
+            return
+        if self._resume_context is not None:
+            ctx_u, res_u = self._resume_context
+            self._resume_context = None
+            await self.soloist.cmd_play(uri=ctx_u, skip_to_uri=res_u)
+            await self.broadcast_bridge_state()
+            return
+        # Check if raw upcoming[0] was deleted by user
+        if self.soloist.upcoming_queue and self.skipped_context_uris:
+            raw_first = str(self.soloist.upcoming_queue[0].get("uri") or "")
+            if raw_first in self.skipped_context_uris:
+                combined_next = self.get_combined_queue()["next_tracks"]
+                if combined_next:
+                    nxt_valid = combined_next[0]["uri"]
+                    # Clear skipped prefixes up to nxt_valid
+                    for raw_e in self.soloist.upcoming_queue:
+                        ru = str(raw_e.get("uri") or "")
+                        if ru == nxt_valid:
+                            break
+                        if ru in self.skipped_context_uris:
+                            self.skipped_context_uris.remove(ru)
+                    await self.soloist.cmd_play(
+                        uri=str(self.soloist.context_uri or ""), skip_to_uri=nxt_valid
+                    )
+                    await self.broadcast_bridge_state()
+                    return
+        await self.soloist.cmd_next()
+
+    async def _on_soloist_auto_advance(
+        self, kind: str, prev_uri: str, new_uri: str, ctx_uri: str
+    ) -> bool:
+        """Intercept Soloist natural track-end / auto-advance so custom_queue & deleted tracks are honored."""
+        if self.soloist.repeat_track:
+            return False
+        if self.custom_queue:
+            if kind == "track_changed" and ctx_uri and new_uri and self._resume_context is None:
+                self._resume_context = (ctx_uri, new_uri)
+            nxt = self.custom_queue.pop(0)
+            self._save_shared_queue()
+            asyncio.create_task(self._play_and_broadcast_auto(nxt["uri"]))
+            return True
+        if kind == "track_ended" and self._resume_context is not None:
+            rc_ctx, rc_track = self._resume_context
+            self._resume_context = None
+            asyncio.create_task(self._play_and_broadcast_auto(rc_ctx, rc_track))
+            return True
+        if kind == "track_changed" and new_uri and new_uri in self.skipped_context_uris:
+            self.skipped_context_uris.remove(new_uri)
+            combined_next = self.get_combined_queue()["next_tracks"]
+            if combined_next:
+                asyncio.create_task(self._play_and_broadcast_auto(ctx_uri or "", combined_next[0]["uri"]))
+            else:
+                asyncio.create_task(self.soloist.cmd_next())
+            return True
+        return False
+
+    async def _play_and_broadcast_auto(self, uri: str, skip_to_uri: str = "") -> None:
+        with contextlib.suppress(Exception):
+            await self.soloist.cmd_play(uri=uri, skip_to_uri=skip_to_uri)
+            await self.broadcast_bridge_state()
+
+    # ============ GUEST WIFI + PAGE SHARE ============
+    @staticmethod
+    def _escape_zxing_wifi(val: str) -> str:
+        out = []
+        for ch in val:
+            if ch in ("\\", ";", ",", ":", '"'):
+                out.append("\\" + ch)
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    def build_wifi_qr_payload(self) -> str:
+        ssid = str(self.wifi_share.get("ssid") or "").strip()
+        if not ssid:
+            return ""
+        sec = str(self.wifi_share.get("security") or "WPA").upper()
+        if sec not in ("WPA", "WEP", "NOPASS"):
+            sec = "WPA"
+        pwd = str(self.wifi_share.get("password") or "")
+        if sec == "NOPASS" or not pwd:
+            t_val = "nopass"
+            p_part = ""
+        else:
+            t_val = sec
+            p_part = f"P:{self._escape_zxing_wifi(pwd)};"
+        h_part = "H:true;" if self.wifi_share.get("hidden") else ""
+        return f"WIFI:T:{t_val};S:{self._escape_zxing_wifi(ssid)};{p_part}{h_part};"
+
+    def save_wifi_share_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        ssid = str(body.get("ssid") or "").strip()[:64]
+        sec = str(body.get("security") or "WPA").upper()
+        if sec not in ("WPA", "WEP", "NOPASS"):
+            sec = "WPA"
+        raw_pwd = body.get("password")
+        if raw_pwd == "******":
+            pwd = str(self.wifi_share.get("password") or "")
+        else:
+            pwd = str(raw_pwd or "")[:128]
+        if sec == "NOPASS":
+            pwd = ""
+        self.wifi_share = {
+            "ssid": ssid,
+            "password": pwd,
+            "security": sec,
+            "hidden": bool(body.get("hidden", False)),
+            "hide_plain_pwd": bool(body.get("hide_plain_pwd", False)),
+        }
+        self._save_json_atomic(WIFI_SHARE_PATH, self.wifi_share, mode=0o600)
+        return self.get_wifi_share_public(include_secret=False)
+
+    def get_wifi_share_public(self, *, include_secret: bool = False) -> dict[str, Any]:
+        ssid = str(self.wifi_share.get("ssid") or "")
+        pwd = str(self.wifi_share.get("password") or "")
+        hide_pwd = bool(self.wifi_share.get("hide_plain_pwd", False))
+        shown_pwd = pwd if (include_secret or not hide_pwd) else ("******" if pwd else "")
+        return {
+            "configured": bool(ssid),
+            "ssid": ssid,
+            "password": shown_pwd,
+            "has_password": bool(pwd),
+            "security": str(self.wifi_share.get("security") or "WPA"),
+            "hidden": bool(self.wifi_share.get("hidden", False)),
+            "hide_plain_pwd": hide_pwd,
+            "share_url": self.get_share_url(),
+            "lan_share_url": self.get_lan_share_url(),
+            "smart_qr_url": self.get_smart_qr_url(include_secret=False),
+        }
+
+    def get_lan_share_url(self) -> str:
+        lan_ip = get_lan_ip(self.net.config.get("jbl_ip", DEFAULT_JBL_IP))
+        if self.net.port_80_bound:
+            return f"http://{lan_ip}"
+        return f"http://{lan_ip}:{WEB_PORT}"
+
+    def get_share_url(self) -> str:
+        tls_cfg = self.tls.load_config()
+        if self.https_bound and tls_cfg.get("domain"):
+            return f"https://{tls_cfg['domain']}"
+        return self.get_lan_share_url()
+
+    def get_smart_qr_url(self, *, include_secret: bool = True) -> str:
+        ssid = str(self.wifi_share.get("ssid") or "").strip()
+        tls_cfg = self.tls.load_config()
+        bootstrap_url = str(tls_cfg.get("bootstrap_url") or "").strip().rstrip("/")
+        target_url = self.get_share_url()
+        if not ssid or not bootstrap_url:
+            return target_url
+        pwd = str(self.wifi_share.get("password") or "") if include_secret else ("******" if self.wifi_share.get("password") else "")
+        sec = str(self.wifi_share.get("security") or "WPA").upper()
+        payload = {
+            "s": ssid,
+            "p": pwd,
+            "t": sec,
+            "u": target_url,
+            "f": self.get_lan_share_url(),
+        }
+        raw_b64 = (
+            base64.urlsafe_b64encode(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        return f"{bootstrap_url}/#{raw_b64}"
+
+    def _safe_username(self, raw_uid: str) -> str:
+        if not raw_uid:
+            return ""
+        if _is_opaque_spotify_uid(raw_uid):
+            return self.display_name or "Spotify 已登录"
+        return raw_uid
+
+    def snapshot_payload(self) -> dict[str, Any]:
+        net_st = self.net.status_dict()["runtime"]
+        safe_fb = self._safe_username(self._catalog_username)
+        playback_st = self.soloist.playback_status_dict(fallback_username=safe_fb)
+        if playback_st is not None and _is_opaque_spotify_uid(str(playback_st.get("username") or "")):
+            playback_st["username"] = self.display_name or "Spotify 已登录"
+        if playback_st is None and self._catalog_username:
+            playback_st = {
+                "username": safe_fb,
+                "device_name": "JBL Authentics 200",
+                "paused": True,
+                "stopped": True,
+                "buffering": False,
+                "shuffle_context": False,
+                "repeat_context": False,
+                "repeat_track": False,
+                "volume": self.bridge.volume,
+                "volume_steps": 100,
+                "track": None,
+            }
+        sol_info = self.soloist.info_dict()
+        if _is_opaque_spotify_uid(str(sol_info.get("paired_user") or "")):
+            sol_info["paired_user"] = self.display_name or "Spotify 已登录"
+        return {
+            "type": "snapshot",
+            "status": playback_st,
+            "auth": self._auth_code,
+            "soloist": sol_info,
+            "queue": self.get_combined_queue(),
+            "bridge": {
+                "state": self.bridge.state,
+                "volume": self.bridge.volume,
+                "jbl_ip": self.net.config.get("jbl_ip", self.bridge.jbl_ip),
+                "last_error": self.bridge.last_error or self.soloist.last_error,
+                "flac_enabled": self.soloist.flac_enabled,
+                "display_name": self.display_name,
+                "avatar_url": self.avatar_url,
+                "share_url": self.get_share_url(),
+                "net_summary": net_st["effective_proxy"],
+                "net_health": self._net_health,
+                "gateway_degraded": net_st["gateway_degraded"],
+                "proxy_degraded": net_st["proxy_degraded"],
+                "active_gateway": net_st["active_gateway"],
+                "wifi_share": {
+                    "configured": bool(self.wifi_share.get("ssid")),
+                    "ssid": str(self.wifi_share.get("ssid") or ""),
+                    "security": str(self.wifi_share.get("security") or "WPA"),
+                    "hide_plain_pwd": bool(self.wifi_share.get("hide_plain_pwd", False)),
+                },
+            },
+        }
+
+    async def broadcast_bridge_state(self) -> None:
+        await self.broadcast(self.snapshot_payload())
+
+    async def broadcast(self, msg: dict[str, Any]) -> None:
+        if not self.ws_clients:
+            return
+        raw = json.dumps(msg, ensure_ascii=False)
+        stale: list[web.WebSocketResponse] = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_str(raw)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.ws_clients.discard(ws)
+
+    async def pause_librespot_quietly(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.soloist.cmd_pause()
+
+    async def get_cached_access_token(self, *, invalidate: bool = False) -> str:
+        """Mint/return cached Login5 bearer token purely in Python (0 go-librespot processes)."""
+        try:
+            _, tok, _ = await self.catalog.get_tokens(invalidate=invalidate)
+            return tok
+        except Exception as exc:
+            log.warning("Pure-Python Login5 token refresh failed: %s", exc)
+            return ""
+
+    async def _post_external_json(
+        self, url: str, *, json_body: dict[str, Any], headers: dict[str, str], proxy_url: str | None
+    ) -> tuple[int, str]:
+        if proxy_url and ProxyConnector is not None:
+            connector = ProxyConnector.from_url(proxy_url, rdns=True)
+            async with aiohttp.ClientSession(
+                connector=connector, timeout=aiohttp.ClientTimeout(total=12)
+            ) as sess:
+                async with sess.post(url, json=json_body, headers=headers) as resp:
+                    return resp.status, await resp.text()
+        assert self.http_session is not None
+        http_proxy = proxy_url if (proxy_url and proxy_url.startswith(("http://", "https://"))) else None
+        async with self.http_session.post(url, json=json_body, headers=headers, proxy=http_proxy) as resp:
+            return resp.status, await resp.text()
+
+    async def test_connectivity(self, candidate_raw: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Live probe of configured proxy, Spotify HTTPS reachability, and JBL speaker AirPlay port."""
+        cfg = self.net._sanitize(candidate_raw) if candidate_raw else dict(self.net.config)
+        proxy_url = self.net.build_proxy_url(cfg)
+        proxy_ok: bool | None = None
+        proxy_ms: int | None = None
+
+        if proxy_url:
+            t0 = time.monotonic()
+            proxy_ok = await asyncio.to_thread(
+                is_tcp_reachable, cfg["proxy_host"], int(cfg["proxy_port"]), 1.2
+            )
+            proxy_ms = round((time.monotonic() - t0) * 1000)
+
+        # Test JBL speaker on LAN
+        jbl_ip = cfg.get("jbl_ip", DEFAULT_JBL_IP)
+        lan_ip = get_lan_ip(jbl_ip)
+        t_spk = time.monotonic()
+        speaker_ok = await asyncio.to_thread(is_tcp_reachable, jbl_ip, DEFAULT_JBL_PORT, 1.0, lan_ip)
+        speaker_ms = round((time.monotonic() - t_spk) * 1000)
+
+        # Test Spotify HTTPS endpoint via effective proxy (or direct if proxy disabled / auto-fallback)
+        use_proxy = proxy_url if (proxy_url and (proxy_ok or not cfg.get("auto_fallback", True))) else None
+        spotify_ok = False
+        spotify_ms: int | None = None
+        spotify_detail = ""
+        t_sp = time.monotonic()
+        try:
+            if use_proxy and ProxyConnector is not None:
+                conn = ProxyConnector.from_url(use_proxy, rdns=True)
+                async with aiohttp.ClientSession(
+                    connector=conn, timeout=aiohttp.ClientTimeout(total=6)
+                ) as sess:
+                    async with sess.get("https://apresolve.spotify.com/?type=accesspoint") as r:
+                        spotify_ok = r.status == 200
+                        spotify_detail = f"HTTP {r.status}"
+            else:
+                assert self.http_session is not None
+                hp = use_proxy if (use_proxy and use_proxy.startswith(("http://", "https://"))) else None
+                async with self.http_session.get(
+                    "https://apresolve.spotify.com/?type=accesspoint",
+                    proxy=hp,
+                    timeout=aiohttp.ClientTimeout(total=6),
+                ) as r:
+                    spotify_ok = r.status == 200
+                    spotify_detail = f"HTTP {r.status}"
+            spotify_ms = round((time.monotonic() - t_sp) * 1000)
+        except Exception as e:
+            spotify_ms = round((time.monotonic() - t_sp) * 1000)
+            spotify_detail = str(e)
+
+        route_note = (
+            f"经代理 {self.net.build_proxy_url(cfg, mask_secret=True)}"
+            if use_proxy
+            else ("代理不可达，已按策略自动回退直连测试" if (proxy_url and not proxy_ok) else f"直连（网关 {self.net.active_gateway or '默认'}）")
+        )
+        return {
+            "ok": spotify_ok and speaker_ok,
+            "route_used": route_note,
+            "proxy_enabled": bool(proxy_url),
+            "proxy_ok": proxy_ok,
+            "proxy_ms": proxy_ms,
+            "spotify_ok": spotify_ok,
+            "spotify_ms": spotify_ms,
+            "spotify_detail": spotify_detail,
+            "speaker_ok": speaker_ok,
+            "speaker_ms": speaker_ms,
+            "speaker_ip": jbl_ip,
+        }
+
+    async def fetch_spotify_home(self, facet: str = "", force_refresh: bool = False) -> dict[str, Any]:
+        """
+        Fetch personalized official Spotify Home recommendations via Pathfinder GraphQL.
+        Compliance & stability safeguards:
+          - Purely on-demand (0 background cron requests when UI is closed)
+          - Single-flight lock deduplicates concurrent LAN browser opens
+          - 10-minute server cache + 20s minimum manual refresh cooldown
+          - Automatic 120s backoff & stale-cache fallback on HTTP 429 or transient errors
+        """
+        facet = facet.strip()
+        async with self._home_fetch_lock:
+            now = time.monotonic()
+            cached_entry = self._home_cache.get(facet)
+            if cached_entry is not None:
+                ts, cached_payload = cached_entry
+                age = now - ts
+                if not force_refresh and age < HOME_CACHE_TTL_SECONDS:
+                    return cached_payload
+                if force_refresh and age < HOME_MIN_REFRESH_INTERVAL:
+                    return cached_payload
+                if now < self._home_backoff_until:
+                    return cached_payload
+
+            assert self.http_session is not None
+            token = await self.get_cached_access_token()
+            if not token:
+                return {
+                    "authenticated": False,
+                    "facet": facet,
+                    "greeting": "欢迎使用",
+                    "chips": [
+                        {"id": "", "label": "全部"},
+                        {"id": "music-chip", "label": "音乐"},
+                        {"id": "podcasts-chip", "label": "播客"},
+                    ],
+                    "shortcuts": [],
+                    "sections": [],
+                }
+
+            async def _query_once(qhash: str, bearer: str) -> tuple[int, dict[str, Any]]:
+                headers = {
+                    "Authorization": f"Bearer {bearer}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
+                    "App-Platform": "WebPlayer",
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+                    ),
+                }
+                req_body = {
+                    "variables": {
+                        "includeHomeChapterVideoCards": False,
+                        "homeEndUserIntegration": "INTEGRATION_DESKTOP",
+                        "timeZone": "Asia/Shanghai",
+                        "sp_t": "",
+                        "facet": facet,
+                        "sectionItemsLimit": 14,
+                        "includeEpisodeContentRatingsV2": False,
+                    },
+                    "operationName": "home",
+                    "extensions": {
+                        "persistedQuery": {
+                            "version": 1,
+                            "sha256Hash": qhash,
+                        }
+                    },
+                }
+                _, eff_proxy = await asyncio.to_thread(self.net.apply_routing_and_proxy_sync)
+                status_code, txt = await self._post_external_json(
+                    SPOTIFY_PATHFINDER_URL, json_body=req_body, headers=headers, proxy_url=eff_proxy
+                )
+                if status_code == 429:
+                    self._home_backoff_until = time.monotonic() + 120.0
+                try:
+                    data = json.loads(txt) if txt else {}
+                except Exception as exc:
+                    raise RuntimeError(f"Pathfinder 返回非 JSON (HTTP {status_code})") from exc
+                return status_code, data
+
+            try:
+                status_code, raw = await _query_once(self._home_query_hash, token)
+                if status_code == 401:
+                    token = await self.get_cached_access_token(invalidate=True)
+                    if token:
+                        status_code, raw = await _query_once(self._home_query_hash, token)
+                if status_code >= 400 and not (raw.get("data") or {}).get("home"):
+                    raise RuntimeError(f"Pathfinder HTTP {status_code}")
+                if not (raw.get("data") or {}).get("home") and raw.get("errors"):
+                    alt_hash = await asyncio.to_thread(_discover_local_home_hash)
+                    if alt_hash and alt_hash != self._home_query_hash:
+                        self._home_query_hash = alt_hash
+                        status_code, raw = await _query_once(self._home_query_hash, token)
+            except Exception as err:
+                self._home_backoff_until = time.monotonic() + 60.0
+                if cached_entry is not None:
+                    log.warning("Serving cached Spotify Home after upstream error: %s", err)
+                    return cached_entry[1]
+                raise
+
+            home = (raw.get("data") or {}).get("home") or {}
+            greeting = (
+                str(((home.get("greeting") or {}).get("transformedLabel")) or "").strip()
+                or str(((home.get("greeting") or {}).get("translatedBaseText")) or "").strip()
+                or "为你推荐"
+            )
+
+            chips = [{"id": "", "label": "全部"}]
+            seen_chip_ids = {""}
+            for ch in home.get("homeChips") or []:
+                if not isinstance(ch, dict):
+                    continue
+                cid = str(ch.get("id") or "").strip()
+                if not cid or cid in seen_chip_ids or cid == "audiobooks-chip":
+                    continue
+                lbl_obj = ch.get("label") or {}
+                lbl = str(lbl_obj.get("transformedLabel") or lbl_obj.get("translatedBaseText") or cid).strip()
+                chips.append({"id": cid, "label": lbl})
+                seen_chip_ids.add(cid)
+            if len(chips) == 1:
+                chips.extend([
+                    {"id": "music-chip", "label": "音乐"},
+                    {"id": "podcasts-chip", "label": "播客"},
+                ])
+
+            shortcuts: list[dict[str, Any]] = []
+            sections: list[dict[str, Any]] = []
+            baseline_pool: list[dict[str, Any]] = []
+            baseline_seen: set[str] = set()
+
+            sec_items = (((home.get("sectionContainer") or {}).get("sections")) or {}).get("items") or []
+            for sec in sec_items:
+                if not isinstance(sec, dict):
+                    continue
+                sdata = sec.get("data") or {}
+                stype = str(sdata.get("__typename") or "")
+                raw_entries = ((sec.get("sectionItems") or {}).get("items")) or []
+
+                title_obj = sdata.get("title") or {}
+                sec_title = str(
+                    title_obj.get("transformedLabel")
+                    or title_obj.get("translatedBaseText")
+                    or title_obj.get("text")
+                    or ""
+                ).strip()
+                if not self.display_name and sec_title.startswith("根据 ") and sec_title.endswith(" 的喜好推荐"):
+                    cand_dn = sec_title[3:-6].strip()
+                    if cand_dn and not _is_opaque_spotify_uid(cand_dn):
+                        self.display_name = cand_dn
+                sub_obj = sdata.get("subtitle") or {}
+                sec_sub = str(
+                    sub_obj.get("transformedLabel")
+                    or sub_obj.get("translatedBaseText")
+                    or sub_obj.get("text")
+                    or ""
+                ).strip()
+
+                parsed_list: list[dict[str, Any]] = []
+                seen_uris: set[str] = set()
+                for entry in raw_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if not self.display_name:
+                        attrs = (((entry.get("content") or {}).get("data")) or {}).get("attributes") or []
+                        for attr in attrs:
+                            if isinstance(attr, dict) and attr.get("key") == "madeFor.username":
+                                cand = str(attr.get("value") or "").strip()
+                                if cand and not _is_opaque_spotify_uid(cand):
+                                    self.display_name = cand
+                                    break
+                    norm = _normalize_home_item(entry)
+                    if not norm or norm["uri"] in seen_uris:
+                        continue
+                    seen_uris.add(norm["uri"])
+                    parsed_list.append(norm)
+
+                if not parsed_list:
+                    continue
+
+                if stype == "HomeShortsSectionData" and not shortcuts:
+                    shortcuts = parsed_list[:8]
+                    continue
+
+                if stype == "HomeFeedBaselineSectionData" or (len(parsed_list) == 1 and sec_title in ("为你打造", "")):
+                    for card in parsed_list:
+                        if card["uri"] in baseline_seen:
+                            continue
+                        baseline_seen.add(card["uri"])
+                        if sec_title and sec_title != "为你打造":
+                            card = dict(card)
+                            card["subtitle"] = f"{sec_title} · {card['subtitle']}" if card["subtitle"] else sec_title
+                        baseline_pool.append(card)
+                    continue
+
+                sections.append({
+                    "uri": str(sec.get("uri") or ""),
+                    "title": sec_title or "精选推荐",
+                    "subtitle": sec_sub,
+                    "items": parsed_list,
+                })
+
+            if baseline_pool:
+                sections.append({
+                    "uri": "spotify:section:baseline-merged",
+                    "title": "为你打造与相似探索" if facet != "podcasts-chip" else "为你精选播客单集",
+                    "subtitle": "基于你的收听偏好实时生成",
+                    "items": baseline_pool[:18],
+                })
+
+            result = {
+                "authenticated": True,
+                "facet": facet,
+                "greeting": greeting,
+                "chips": chips,
+                "shortcuts": shortcuts,
+                "sections": sections,
+                "fetched_at": int(time.time()),
+            }
+            self._home_cache[facet] = (time.monotonic(), result)
+            return result
+
+    async def proxy_librespot(
+        self, method: str, path: str, *, params: dict[str, str] | None = None, json_body: Any = None
+    ) -> web.Response:
+        assert self.http_session is not None
+        url = f"{LIBRESPOT_API}{path}"
+        try:
+            async with self.http_session.request(method, url, params=params, json=json_body) as r:
+                body = await r.read()
+                ctype = r.headers.get("Content-Type", "application/json")
+                return web.Response(status=r.status, body=body, content_type=ctype.split(";")[0])
+        except Exception as e:
+            return web.json_response({"error": f"后台引擎暂未就绪: {e}"}, status=503)
+
+
+APPLE_TOUCH_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">'
+    '<defs>'
+    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#14261c"/>'
+    '<stop offset="100%" stop-color="#070809"/>'
+    '</linearGradient>'
+    '</defs>'
+    '<rect width="180" height="180" rx="40" fill="url(#bg)"/>'
+    '<circle cx="90" cy="90" r="62" fill="#1ed760"/>'
+    '<path d="M58 74c21-6.5 45-4.5 63 6.5M63 92c17-5.2 36-3.2 52 5.2M68 109c13-3.8 28-2.2 41 4.2" '
+    'stroke="#000000" stroke-width="10.5" stroke-linecap="round" fill="none"/>'
+    '</svg>'
+)
+
+_CACHED_TOUCH_ICON_PNG: bytes | None = None
+
+
+def build_apple_touch_icon_png(size: int = 180) -> bytes:
+    """
+    Zero-dependency (pure stdlib `zlib` + `struct`) 180x180 RGBA PNG generator
+    for iOS Safari Home Screen (`apple-touch-icon.png`), cached after first call.
+    Renders a dark gradient background with an anti-aliased #1ed760 soundwave disc.
+    """
+    global _CACHED_TOUCH_ICON_PNG
+    if _CACHED_TOUCH_ICON_PNG is not None and size == 180:
+        return _CACHED_TOUCH_ICON_PNG
+
+    cx = cy = (size - 1) / 2.0
+    disc_r = size * 0.345
+
+    arcs = (
+        (-0.08, 0.34, 0.058, -2.02, -0.96),
+        (0.03, 0.28, 0.052, -2.00, -0.98),
+        (0.13, 0.22, 0.046, -1.98, -1.00),
+    )
+
+    raw_rows = bytearray()
+    for y in range(size):
+        raw_rows.append(0)  # PNG filter type 0 (None)
+        ny = (y - cy) / disc_r
+        bg_t = y / max(1, size - 1)
+        bg_r = int(20 * (1.0 - bg_t) + 7 * bg_t)
+        bg_g = int(36 * (1.0 - bg_t) + 8 * bg_t)
+        bg_b = int(26 * (1.0 - bg_t) + 10 * bg_t)
+
+        for x in range(size):
+            dx = x - cx
+            dy = y - cy
+            dist = math.hypot(dx, dy)
+
+            circle_cov = max(0.0, min(1.0, disc_r + 0.6 - dist))
+            if circle_cov <= 0.0:
+                raw_rows.extend((bg_r, bg_g, bg_b, 255))
+                continue
+
+            nx = dx / disc_r
+            wave_cov = 0.0
+            for ay_off, ar, half_w, ang_min, ang_max in arcs:
+                ady = ny - (ay_off + ar * 0.85)
+                adx = nx + 0.02
+                adist = math.hypot(adx, ady)
+                ang = math.atan2(ady, adx)
+                if ang_min <= ang <= ang_max:
+                    d_arc = abs(adist - ar)
+                else:
+                    d1 = math.hypot(adx - ar * math.cos(ang_min), ady - ar * math.sin(ang_min))
+                    d2 = math.hypot(adx - ar * math.cos(ang_max), ady - ar * math.sin(ang_max))
+                    d_arc = min(d1, d2)
+                cov = max(0.0, min(1.0, (half_w + 0.014 - d_arc) / 0.024))
+                if cov > wave_cov:
+                    wave_cov = cov
+
+            fg_r = int(30 * (1.0 - wave_cov))
+            fg_g = int(215 * (1.0 - wave_cov))
+            fg_b = int(96 * (1.0 - wave_cov))
+
+            r = int(bg_r * (1.0 - circle_cov) + fg_r * circle_cov)
+            g = int(bg_g * (1.0 - circle_cov) + fg_g * circle_cov)
+            b = int(bg_b * (1.0 - circle_cov) + fg_b * circle_cov)
+            raw_rows.extend((r, g, b, 255))
+
+    def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)  # 8-bit RGBA
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+    if size == 180:
+        _CACHED_TOUCH_ICON_PNG = png_bytes
+    return png_bytes
+
+
+def create_app(orch: Orchestrator) -> web.Application:
+    @web.middleware
+    async def cors_pna_middleware(req: web.Request, handler: Any) -> web.StreamResponse:
+        cors_paths = ("/api/ping", "/apple-touch-icon.png", "/apple-touch-icon.svg", "/favicon.ico")
+        if req.method == "OPTIONS" and (req.path in cors_paths or "Origin" in req.headers):
+            return web.Response(
+                status=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "*",
+                    "Access-Control-Allow-Private-Network": "true",
+                    "Access-Control-Max-Age": "86400",
+                },
+            )
+        resp = await handler(req)
+        if req.path in cors_paths:
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+            resp.headers["Timing-Allow-Origin"] = "*"
+        return resp
+
+    app = web.Application(middlewares=[cors_pna_middleware])
+
+    async def handle_index(_req: web.Request) -> web.FileResponse:
+        return web.FileResponse(
+            STATIC_DIR / "index.html",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    async def handle_ws(req: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=25)
+        await ws.prepare(req)
+        orch.ws_clients.add(ws)
+        await ws.send_str(json.dumps(orch.snapshot_payload(), ensure_ascii=False))
+        try:
+            async for _ in ws:
+                pass
+        finally:
+            orch.ws_clients.discard(ws)
+        return ws
+
+    async def handle_snapshot(_req: web.Request) -> web.Response:
+        await orch.refresh_status()
+        return web.json_response(orch.snapshot_payload())
+
+    async def handle_ping(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {"ok": True, "app": "party-room", "ts": int(time.time())},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_qrcode(_req: web.Request) -> web.Response:
+        url = orch.get_smart_qr_url(include_secret=True)
+        qr = qrcode.QRCode(box_size=8, border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        return web.Response(
+            body=buf.getvalue(),
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_network_get(_req: web.Request) -> web.Response:
+        await asyncio.to_thread(orch.net.apply_routing_and_proxy_sync)
+        return web.json_response(orch.net.status_dict())
+
+    async def handle_network_save(req: web.Request) -> web.Response:
+        body = await req.json()
+        # Preserve existing password if UI sends masked placeholder
+        if body.get("proxy_pass") == "******":
+            body["proxy_pass"] = orch.net.config.get("proxy_pass", "")
+        try:
+            orch.net.update(body)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+        await asyncio.to_thread(orch.net.apply_routing_and_proxy_sync)
+        orch._home_cache.clear()
+        await orch.bridge.on_paused_or_stopped()
+        ready = await orch.restart_librespot_and_wait(timeout=6.0)
+        if orch.soloist.is_configured:
+            await orch.soloist.restart_daemon()
+        await orch.probe_and_update_net_health(broadcast=False)
+        await orch.broadcast_bridge_state()
+        resp = orch.net.status_dict()
+        resp["net_health"] = orch._net_health
+        resp["ok"] = True
+        resp["ready"] = ready
+        return web.json_response(resp)
+
+    async def handle_network_test(req: web.Request) -> web.Response:
+        raw = await req.read()
+        body = json.loads(raw) if raw else None
+        if isinstance(body, dict) and body.get("proxy_pass") == "******":
+            body["proxy_pass"] = orch.net.config.get("proxy_pass", "")
+        try:
+            res = await orch.test_connectivity(body if isinstance(body, dict) else None)
+            if body is None or body == orch.net.config:
+                asyncio.create_task(orch.probe_and_update_net_health(broadcast=True))
+            return web.json_response(res)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+    async def handle_favicon(_req: web.Request) -> web.Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            '<circle cx="32" cy="32" r="30" fill="#1ed760"/>'
+            '<path d="M18 25c10-3 21-2 29 3M20 34c8-2.5 17-1.5 24 2.5M22 42c6-1.8 13-1 19 2" '
+            'stroke="#000" stroke-width="4.5" stroke-linecap="round" fill="none"/></svg>'
+        )
+        return web.Response(text=svg, content_type="image/svg+xml")
+
+    async def handle_apple_touch_icon_svg(_req: web.Request) -> web.Response:
+        return web.Response(
+            text=APPLE_TOUCH_ICON_SVG,
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    async def handle_apple_touch_icon_png(_req: web.Request) -> web.Response:
+        png = await asyncio.to_thread(build_apple_touch_icon_png, 180)
+        return web.Response(
+            body=png,
+            content_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    async def handle_manifest(_req: web.Request) -> web.Response:
+        manifest = {
+            "id": "/",
+            "name": "Party Room · JBL Authentics 200 共享音乐中心",
+            "short_name": "Party Room",
+            "description": "局域网免登录 Spotify 无损点歌、实时共享队列与 AirPlay 2 音响控制",
+            "lang": "zh-CN",
+            "start_url": "/",
+            "scope": "/",
+            "display": "standalone",
+            "orientation": "portrait",
+            "background_color": "#000000",
+            "theme_color": "#000000",
+            "categories": ["music", "entertainment"],
+            "icons": [
+                {
+                    "src": "/apple-touch-icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any",
+                },
+                {
+                    "src": "/apple-touch-icon.png",
+                    "sizes": "180x180",
+                    "type": "image/png",
+                    "purpose": "any maskable",
+                },
+            ],
+        }
+        return web.Response(
+            text=json.dumps(manifest, ensure_ascii=False, indent=2),
+            content_type="application/manifest+json",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    async def handle_home(req: web.Request) -> web.Response:
+        facet = req.query.get("facet", "")
+        force = req.query.get("refresh", "") in ("1", "true")
+        try:
+            data = await orch.fetch_spotify_home(facet=facet, force_refresh=force)
+            return web.json_response(data)
+        except Exception as e:
+            log.exception("Failed fetching Pathfinder home feed")
+            return web.json_response({"error": f"获取 Spotify 首页推荐失败: {e}"}, status=502)
+
+    async def handle_soloist_get(_req: web.Request) -> web.Response:
+        return web.json_response(orch.soloist.info_dict())
+
+    async def handle_soloist_setup(req: web.Request) -> web.Response:
+        body = await req.json()
+        try:
+            info = await orch.soloist.configure_and_start(
+                api_key=str(body.get("api_key") or ""),
+                consent=bool(body.get("consent", False)),
+            )
+            await orch.broadcast_bridge_state()
+            return web.json_response({"ok": True, "soloist": info})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+    async def handle_quality(req: web.Request) -> web.Response:
+        body = await req.json()
+        want_flac = bool(body.get("flac_enabled", True))
+        was_playing = orch.soloist.playback_status == "playing" and orch.soloist.is_active
+        prev_uri = str((orch.soloist.current_track or {}).get("uri") or "")
+        prev_pos = orch.soloist.current_position_ms()
+
+        await orch.bridge.on_paused_or_stopped()
+        await orch.soloist.set_flac_quality(want_flac)
+
+        resumed = False
+        if was_playing and prev_uri:
+            for _ in range(25):
+                if orch.soloist.info_dict()["ws_connected"]:
+                    break
+                await asyncio.sleep(0.15)
+            with contextlib.suppress(Exception):
+                await orch.soloist.cmd_play(uri=prev_uri)
+                if prev_pos > 1500:
+                    await asyncio.sleep(0.35)
+                    await orch.soloist.cmd_seek(prev_pos)
+                resumed = True
+
+        await orch.broadcast_bridge_state()
+        return web.json_response({
+            "ok": True,
+            "flac_enabled": orch.soloist.flac_enabled,
+            "ready": True,
+            "resumed": resumed,
+        })
+
+    async def handle_reauth(req: web.Request) -> web.Response:
+        raw = await req.read()
+        body = json.loads(raw) if raw else {}
+        if orch._catalog_username and not body.get("force"):
+            return web.json_response(orch.snapshot_payload())
+        await orch.restart_librespot_and_wait(timeout=4.0, force_pairing=bool(body.get('force')))
+        return web.json_response(orch.snapshot_payload())
+
+    async def handle_volume(req: web.Request) -> web.Response:
+        body = await req.json()
+        vol = max(0, min(100, int(body.get("volume", orch.bridge.volume))))
+        await orch.bridge.set_volume(vol)
+        return web.json_response({"ok": True, "volume": vol})
+
+    async def handle_player_queue(_req: web.Request) -> web.Response:
+        return web.json_response(orch.get_combined_queue())
+
+    async def handle_queue_add(req: web.Request) -> web.Response:
+        body = await req.json()
+        try:
+            q = await orch.queue_add(
+                str(body.get("uri") or ""),
+                body.get("track") if isinstance(body.get("track"), dict) else None,
+                position=str(body.get("position") or "end"),
+            )
+            return web.json_response({"ok": True, "queue": q})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def handle_queue_remove(req: web.Request) -> web.Response:
+        body = await req.json()
+        q = await orch.queue_remove(str(body.get("qid") or ""), str(body.get("uri") or ""))
+        return web.json_response({"ok": True, "queue": q})
+
+    async def handle_queue_reorder(req: web.Request) -> web.Response:
+        body = await req.json()
+        q = await orch.queue_reorder(int(body.get("from_index", -1)), int(body.get("to_index", -1)))
+        return web.json_response({"ok": True, "queue": q})
+
+    async def handle_queue_clear(req: web.Request) -> web.Response:
+        raw = await req.read()
+        body = json.loads(raw) if raw else {}
+        q = await orch.queue_clear(str(body.get("scope") or "all"))
+        return web.json_response({"ok": True, "queue": q})
+
+    async def handle_queue_jump(req: web.Request) -> web.Response:
+        body = await req.json()
+        try:
+            await orch.queue_jump(str(body.get("qid") or ""), str(body.get("uri") or ""))
+            return web.json_response({"ok": True, "queue": orch.get_combined_queue()})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def handle_wifi_share_get(req: web.Request) -> web.Response:
+        want_edit = req.query.get("edit", "") in ("1", "true")
+        return web.json_response(orch.get_wifi_share_public(include_secret=want_edit))
+
+    async def handle_wifi_share_post(req: web.Request) -> web.Response:
+        body = await req.json()
+        res = orch.save_wifi_share_config(body if isinstance(body, dict) else {})
+        await orch.broadcast_bridge_state()
+        return web.json_response({"ok": True, "wifi_share": res})
+
+    async def handle_wifi_qrcode_svg(_req: web.Request) -> web.Response:
+        payload = orch.build_wifi_qr_payload()
+        if not payload:
+            return web.Response(status=404, text="Wi-Fi SSID not configured")
+        qr = qrcode.QRCode(box_size=8, border=2)
+        qr.add_data(payload)
+        qr.make(fit=True)
+        img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        return web.Response(
+            body=buf.getvalue(),
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_player_cmd(req: web.Request) -> web.Response:
+        cmd = req.match_info["cmd"]
+        raw = await req.read()
+        body = json.loads(raw) if raw else {}
+        if cmd == "add_to_queue":
+            try:
+                await orch.queue_add(
+                    str(body.get("uri") or ""),
+                    body.get("track") if isinstance(body.get("track"), dict) else None,
+                    position=str(body.get("position") or "end"),
+                )
+                return web.Response(status=204)
+            except Exception as e:
+                return web.json_response({"error": str(e)}, status=400)
+        if cmd == "volume":
+            vol = max(0, min(100, int(body.get("volume", orch.bridge.volume))))
+            await orch.bridge.set_volume(vol)
+            return web.Response(status=204)
+        if not orch.soloist.is_configured:
+            return web.json_response(
+                {"error": "请先在页面上方填入你的 Spotify Soloist 官方 API Key 完成播放引擎激活"},
+                status=400,
+            )
+        try:
+            if cmd == "play":
+                await orch.player_play(
+                    uri=str(body.get("uri") or ""),
+                    skip_to_uri=str(body.get("skip_to_uri") or ""),
+                )
+            elif cmd == "playpause":
+                if orch.soloist.playback_status in ("idle", "stopped") and not orch.soloist.current_track and orch.custom_queue:
+                    nxt = orch.custom_queue.pop(0)
+                    orch._save_shared_queue()
+                    await orch.soloist.cmd_play(uri=nxt["uri"])
+                else:
+                    await orch.soloist.cmd_playpause()
+            elif cmd in ("pause", "stop"):
+                await orch.soloist.cmd_pause()
+            elif cmd == "next":
+                await orch.player_next(target_uri=str(body.get("uri") or ""))
+            elif cmd == "prev":
+                await orch.soloist.cmd_prev()
+            elif cmd == "seek":
+                await orch.soloist.cmd_seek(int(body.get("position") or 0))
+            elif cmd == "shuffle_context":
+                await orch.soloist.cmd_shuffle(bool(body.get("shuffle_context", False)))
+            elif cmd == "repeat_context":
+                await orch.soloist.cmd_repeat_context(bool(body.get("repeat_context", False)))
+            elif cmd == "repeat_track":
+                await orch.soloist.cmd_repeat_track(bool(body.get("repeat_track", False)))
+            else:
+                return web.json_response({"error": f"未知播放指令: {cmd}"}, status=404)
+            await orch.broadcast_bridge_state()
+            return web.Response(status=204)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=503)
+
+    async def handle_context_tracks_ready(req: web.Request) -> web.Response:
+        """Resolve context tracks directly from official Spotify spclient (0 sidecar daemon)."""
+        uri = req.query.get("uri", "").strip()
+        if not uri:
+            return web.json_response({"error": "missing uri"}, status=400)
+        try:
+            data = await orch.catalog.fetch_context_tracks(uri)
+            return web.json_response(data)
+        except Exception as e:
+            log.warning("Direct context_tracks failed for %s: %s", uri, e)
+            return web.json_response({"error": str(e)}, status=502)
+
+    async def handle_direct_search(req: web.Request) -> web.Response:
+        kind = req.match_info["kind"]
+        q = req.query.get("q", "").strip()
+        limit = int(req.query.get("limit", "10") or 10)
+        offset = int(req.query.get("offset", "0") or 0)
+        try:
+            res = await orch.catalog.search_typed(kind, q, limit=limit, offset=offset)
+            return web.json_response(res)
+        except Exception as e:
+            log.warning("Direct search (%s, %r) failed: %s", kind, q, e)
+            return web.json_response({"error": str(e)}, status=502)
+
+    async def handle_liked_get(req: web.Request) -> web.Response:
+        raw_uris = req.query.get("uris", "")
+        uris = [u.strip() for u in raw_uris.split(",") if u.strip()]
+        try:
+            items = await orch.catalog.check_liked(uris)
+            return web.json_response({"items": items})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
+
+    async def handle_liked_post(req: web.Request) -> web.Response:
+        body = await req.json()
+        uris = list(body.get("uris") or [])
+        liked = bool(body.get("liked", True))
+        try:
+            await orch.catalog.set_liked(uris, liked)
+            return web.Response(status=204)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
+
+    async def handle_proxy_get(req: web.Request) -> web.Response:
+        sub = "/" + req.match_info["subpath"]
+        return await orch.proxy_librespot("GET", sub, params=dict(req.query))
+
+    async def handle_proxy_post(req: web.Request) -> web.Response:
+        sub = "/" + req.match_info["subpath"]
+        raw = await req.read()
+        payload = json.loads(raw) if raw else None
+        resp = await orch.proxy_librespot("POST", sub, json_body=payload)
+        asyncio.create_task(orch.refresh_status())
+        return resp
+
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/favicon.ico", handle_favicon)
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    app.router.add_get("/apple-touch-icon.svg", handle_apple_touch_icon_svg)
+    app.router.add_get("/apple-touch-icon.png", handle_apple_touch_icon_png)
+    app.router.add_get("/apple-touch-icon-precomposed.png", handle_apple_touch_icon_png)
+    app.router.add_get("/ws", handle_ws)
+    app.router.add_get("/api/ping", handle_ping)
+    app.router.add_get("/api/snapshot", handle_snapshot)
+    app.router.add_get("/api/home", handle_home)
+    app.router.add_get("/api/qrcode.svg", handle_qrcode)
+    app.router.add_get("/api/wifi_share", handle_wifi_share_get)
+    app.router.add_post("/api/wifi_share", handle_wifi_share_post)
+    app.router.add_get("/api/wifi_qrcode.svg", handle_wifi_qrcode_svg)
+    app.router.add_post("/api/queue/add", handle_queue_add)
+    app.router.add_post("/api/queue/remove", handle_queue_remove)
+    app.router.add_post("/api/queue/reorder", handle_queue_reorder)
+    app.router.add_post("/api/queue/clear", handle_queue_clear)
+    app.router.add_post("/api/queue/jump", handle_queue_jump)
+    app.router.add_get("/api/network", handle_network_get)
+    app.router.add_post("/api/network", handle_network_save)
+    app.router.add_post("/api/network/test", handle_network_test)
+    app.router.add_get("/api/soloist", handle_soloist_get)
+    app.router.add_post("/api/soloist/setup", handle_soloist_setup)
+    app.router.add_post("/api/quality", handle_quality)
+    app.router.add_post("/api/reauth", handle_reauth)
+    app.router.add_post("/api/volume", handle_volume)
+    app.router.add_get("/api/context_tracks", handle_context_tracks_ready)
+    app.router.add_get("/api/ls/player/queue", handle_player_queue)
+    app.router.add_post("/api/ls/player/{cmd}", handle_player_cmd)
+    app.router.add_get("/api/ls/search/{kind}", handle_direct_search)
+    app.router.add_get("/api/ls/library/liked", handle_liked_get)
+    app.router.add_post("/api/ls/library/liked", handle_liked_post)
+    app.router.add_get("/api/ls/{subpath:.+}", handle_proxy_get)
+    app.router.add_post("/api/ls/{subpath:.+}", handle_proxy_post)
+
+    async def on_startup(_app: web.Application) -> None:
+        await orch.start()
+
+    async def on_cleanup(_app: web.Application) -> None:
+        await orch.stop()
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+async def _run_server() -> None:
+    orch = Orchestrator()
+    app = create_app(orch)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    sites: list[web.TCPSite] = []
+    if WEB_ENABLE_PORT_80 and WEB_PORT != 80:
+        try:
+            site80 = web.TCPSite(runner, WEB_HOST, 80)
+            await site80.start()
+            orch.net.port_80_bound = True
+            sites.append(site80)
+            log.info("Bound port 80 for zero-port LAN access (%s)", orch.get_share_url())
+        except Exception as e:
+            log.warning("Could not bind port 80 (%s); continuing on port %d", e, WEB_PORT)
+
+    site_main = web.TCPSite(runner, WEB_HOST, WEB_PORT)
+    await site_main.start()
+    if WEB_PORT == 80:
+        orch.net.port_80_bound = True
+    sites.append(site_main)
+
+    ssl_ctx = await orch.tls.ensure_certificate_ready()
+    if ssl_ctx is not None:
+        try:
+            site443 = web.TCPSite(runner, WEB_HOST, 443, ssl_context=ssl_ctx)
+            await site443.start()
+            orch.https_bound = True
+            orch.tls.start_auto_renewal()
+            sites.append(site443)
+            log.info("Bound port 443 HTTPS for %s (12h auto-renew active)", orch.get_share_url())
+        except Exception as e:
+            log.warning("Could not bind port 443 HTTPS (%s)", e)
+
+    log.info("JBL Shared Spotify Web Controller ready at %s (and :%d)", orch.get_share_url(), WEB_PORT)
+    stop_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_ev.set)
+    await stop_ev.wait()
+    await runner.cleanup()
+
+
+def main() -> None:
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_run_server())
+
+
+if __name__ == "__main__":
+    main()

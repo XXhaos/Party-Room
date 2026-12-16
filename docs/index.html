@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#121212" />
+  <title>Party Room · 智能连网入口</title>
+  <style>
+    :root {
+      --bg: #0c0c0e;
+      --card: #18181c;
+      --card-2: #222228;
+      --green: #1ed760;
+      --green-dark: #169c46;
+      --text: #ffffff;
+      --sub: #a7a7b0;
+      --border: rgba(255, 255, 255, 0.09);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      min-height: 100vh;
+      min-height: 100dvh;
+      background: radial-gradient(circle at 50% 0%, rgba(30, 215, 96, 0.16), transparent 52%), var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Helvetica Neue", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: calc(20px + env(safe-area-inset-top, 0px)) 18px calc(24px + env(safe-area-inset-bottom, 0px));
+    }
+    .loader-view {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+    .pulse-ring {
+      width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      background: rgba(30, 215, 96, 0.15);
+      border: 2px solid var(--green);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      animation: pulse 1.3s infinite ease-in-out;
+      box-shadow: 0 0 28px rgba(30, 215, 96, 0.28);
+    }
+    .pulse-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+    @keyframes pulse {
+      0%, 100% { transform: scale(0.94); opacity: 0.85; }
+      50% { transform: scale(1.06); opacity: 1; }
+    }
+    .loader-txt {
+      font-size: 15px;
+      font-weight: 600;
+      color: #e4e4e7;
+      letter-spacing: 0.2px;
+    }
+    .loader-sub {
+      font-size: 12.5px;
+      color: var(--sub);
+    }
+
+    .card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 24px 20px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      display: none;
+      animation: fadeUp 0.24s ease-out;
+    }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(30, 215, 96, 0.12);
+      color: var(--green);
+      border: 1px solid rgba(30, 215, 96, 0.28);
+      margin-bottom: 14px;
+    }
+    .badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      animation: pulse 1.2s infinite;
+    }
+    .title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.3px;
+      margin-bottom: 4px;
+    }
+    .subtitle {
+      font-size: 13.5px;
+      color: var(--sub);
+      line-height: 1.5;
+      margin-bottom: 18px;
+    }
+    .wifi-box {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 15px;
+      margin-bottom: 16px;
+    }
+    .wifi-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .wifi-row + .wifi-row {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .lbl {
+      font-size: 11.5px;
+      color: var(--sub);
+      margin-bottom: 3px;
+    }
+    .val {
+      font-size: 16px;
+      font-weight: 700;
+      color: #fff;
+      word-break: break-all;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    }
+    .mini-btn {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e4e4e7;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 999px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mini-btn:active { transform: scale(0.96); }
+
+    .primary-btn {
+      width: 100%;
+      min-height: 50px;
+      border: none;
+      border-radius: 999px;
+      background: var(--green);
+      color: #000;
+      font-size: 15.5px;
+      font-weight: 800;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      box-shadow: 0 8px 24px rgba(30, 215, 96, 0.28);
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+    .primary-btn:active { transform: scale(0.98); background: var(--green-dark); }
+    .primary-btn.copied {
+      background: #22c55e;
+      color: #041309;
+    }
+
+    .steps {
+      margin-top: 16px;
+      background: rgba(255, 255, 255, 0.03);
+      border-radius: 14px;
+      padding: 12px 14px;
+      font-size: 12.5px;
+      color: #d4d4d8;
+      line-height: 1.65;
+    }
+    .steps strong { color: #fff; }
+
+    .radar-bar {
+      margin-top: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--sub);
+    }
+    .spinner {
+      width: 13px;
+      height: 13px;
+      border: 2px solid rgba(30, 215, 96, 0.25);
+      border-top-color: var(--green);
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .direct-links {
+      margin-top: 14px;
+      padding-top: 13px;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      text-align: center;
+    }
+    .direct-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 42px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.04);
+      color: #fff;
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 700;
+    }
+    .fallback-link {
+      color: var(--sub);
+      font-size: 11.5px;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="loader" class="loader-view">
+    <div class="pulse-ring"><div class="pulse-dot"></div></div>
+    <div id="loader-txt" class="loader-txt">正在进入 Party Room…</div>
+    <div class="loader-sub">正在检测家里 Wi-Fi 连接状态</div>
+  </div>
+
+  <div id="wifi-card" class="card">
+    <div class="badge"><span class="badge-dot"></span><span>尚未连接家里 Wi-Fi · 连上自动进房</span></div>
+    <div class="title">Party Room</div>
+    <div id="card-sub" class="subtitle">先连上家里 Wi-Fi，页面检测到连接后会自动跳入共享点歌台，无需再次扫码。</div>
+
+    <div id="wifi-info-box" class="wifi-box">
+      <div class="wifi-row">
+        <div>
+          <div class="lbl">Wi-Fi 名称 (SSID)</div>
+          <div id="ssid-val" class="val">-</div>
+        </div>
+        <button class="mini-btn" onclick="copyText(cfg.s, '已复制 Wi-Fi 名称')">复制名称</button>
+      </div>
+      <div id="pwd-row" class="wifi-row">
+        <div>
+          <div class="lbl">Wi-Fi 密码</div>
+          <div id="pwd-val" class="val">••••••••</div>
+        </div>
+        <button id="toggle-pwd-btn" class="mini-btn" onclick="togglePwd()">显示密码</button>
+      </div>
+    </div>
+
+    <button id="copy-pwd-btn" class="primary-btn" onclick="copyWifiPwd()">
+      <span>📋 一键复制 Wi-Fi 密码</span>
+    </button>
+
+    <div class="steps">
+      <div>① 点击上方按钮复制密码，打开手机 <strong>设置 → Wi-Fi</strong> 选择 <strong id="step-ssid">家里 Wi-Fi</strong> 连接；</div>
+      <div>② 连上后<strong>切回本页面</strong>，系统会自动跳入 Party Room 点歌界面。</div>
+    </div>
+
+    <div class="radar-bar">
+      <span class="spinner"></span>
+      <span id="radar-txt">正在后台持续感应局域网连接…</span>
+    </div>
+
+    <div class="direct-links">
+      <a id="direct-primary" class="direct-btn" href="https://music.dragonisheep.com/">已连上 Wi-Fi？直接进入点歌台 →</a>
+      <a id="direct-fallback" class="fallback-link" href="http://10.11.30.50/">备用内网直连入口 (10.11.30.50)</a>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      function decodeB64Url(str) {
+        try {
+          var b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          var bin = atob(b64);
+          var bytes = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+        } catch (e) {
+          return null;
+        }
+      }
+
+      var rawHash = (location.hash || '').replace(/^#/, '').trim();
+      var parsed = rawHash ? decodeB64Url(rawHash) : null;
+      window.cfg = Object.assign({
+        s: '',
+        p: '',
+        t: 'WPA',
+        u: 'https://music.dragonisheep.com',
+        f: 'http://10.11.30.50'
+      }, parsed || {});
+
+      var targetUrl = String(cfg.u || 'https://music.dragonisheep.com').replace(/\/+$/, '');
+      var fallbackUrl = String(cfg.f || 'http://10.11.30.50').replace(/\/+$/, '');
+      var jumped = false;
+      var cardShown = false;
+      var pwdVisible = false;
+
+      document.getElementById('direct-primary').href = targetUrl + '/';
+      document.getElementById('direct-fallback').href = fallbackUrl + '/';
+
+      if (cfg.s) {
+        document.getElementById('ssid-val').textContent = cfg.s;
+        document.getElementById('step-ssid').textContent = '「' + cfg.s + '」';
+      } else {
+        document.getElementById('wifi-info-box').style.display = 'none';
+        document.getElementById('copy-pwd-btn').style.display = 'none';
+      }
+
+      if (!cfg.p || cfg.t === 'NOPASS') {
+        document.getElementById('pwd-row').style.display = 'none';
+        document.getElementById('copy-pwd-btn').style.display = 'none';
+      }
+
+      window.togglePwd = function () {
+        pwdVisible = !pwdVisible;
+        document.getElementById('pwd-val').textContent = pwdVisible ? cfg.p : '••••••••';
+        document.getElementById('toggle-pwd-btn').textContent = pwdVisible ? '隐藏密码' : '显示密码';
+      };
+
+      window.copyText = function (text, okMsg) {
+        if (!text) return;
+        function done() {
+          var radar = document.getElementById('radar-txt');
+          if (radar && okMsg) radar.textContent = '✓ ' + okMsg + '，正在等待 Wi-Fi 连接…';
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(function () { fallbackCopy(text, done); });
+        } else {
+          fallbackCopy(text, done);
+        }
+      };
+
+      function fallbackCopy(text, cb) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        if (cb) cb();
+      }
+
+      window.copyWifiPwd = function () {
+        if (!cfg.p) return;
+        var btn = document.getElementById('copy-pwd-btn');
+        copyText(cfg.p, '密码已复制');
+        btn.classList.add('copied');
+        btn.innerHTML = '<span>✓ 密码已复制！去设置连接「' + (cfg.s || 'Wi-Fi') + '」</span>';
+      };
+
+      function enterPartyRoom(dest) {
+        if (jumped) return;
+        jumped = true;
+        var loader = document.getElementById('loader');
+        var card = document.getElementById('wifi-card');
+        card.style.display = 'none';
+        loader.style.display = 'flex';
+        document.getElementById('loader-txt').textContent = '✓ 已连接家里 Wi-Fi，正在进入点歌台…';
+        window.location.replace(dest + '/');
+      }
+
+      function probeOnce(timeoutMs) {
+        if (jumped) return Promise.resolve(true);
+        return new Promise(function (resolve) {
+          var settled = false;
+          var timer = setTimeout(function () {
+            if (!settled) { settled = true; resolve(false); }
+          }, timeoutMs || 700);
+
+          function win(urlBase) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              enterPartyRoom(urlBase);
+              resolve(true);
+            }
+          }
+
+          var ts = Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+
+          // Probe 1: CORS /api/ping on HTTPS local domain
+          try {
+            var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            var fTimer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 700) : null;
+            fetch(targetUrl + '/api/ping?t=' + ts, {
+              method: 'GET',
+              mode: 'cors',
+              cache: 'no-store',
+              signal: ctrl ? ctrl.signal : undefined
+            }).then(function (r) {
+              if (fTimer) clearTimeout(fTimer);
+              if (r && r.ok) win(targetUrl);
+            }).catch(function () {});
+          } catch (e) {}
+
+          // Probe 2: Image beacon on HTTPS local domain (zero CORS preflight needed)
+          try {
+            var img = new Image();
+            img.onload = function () { win(targetUrl); };
+            img.src = targetUrl + '/apple-touch-icon.png?t=' + ts;
+          } catch (e) {}
+        });
+      }
+
+      function showWifiCard() {
+        if (jumped || cardShown) return;
+        cardShown = true;
+        document.getElementById('loader').style.display = 'none';
+        document.getElementById('wifi-card').style.display = 'block';
+      }
+
+      // Initial fast probe (650ms): already-connected guests jump immediately without seeing card
+      probeOnce(650).then(function (ok) {
+        if (!ok && !jumped) {
+          showWifiCard();
+        }
+      });
+
+      // Continuous background polling while guest connects to Wi-Fi
+      setInterval(function () {
+        if (!jumped) probeOnce(850);
+      }, 1000);
+
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && !jumped) probeOnce(900);
+      });
+      window.addEventListener('online', function () {
+        if (!jumped) setTimeout(function () { probeOnce(900); }, 250);
+      });
+      window.addEventListener('focus', function () {
+        if (!jumped) probeOnce(900);
+      });
+    })();
+  </script>
+</body>
+</html>

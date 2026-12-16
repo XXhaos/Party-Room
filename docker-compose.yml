@@ -1,0 +1,46 @@
+services:
+  jbl-spotify-web:
+    build:
+      context: .
+      args:
+        HTTP_PROXY: ${BUILD_PROXY:-http://10.11.30.131:6152}
+        HTTPS_PROXY: ${BUILD_PROXY:-http://10.11.30.131:6152}
+    image: jbl-spotify-web:latest
+    container_name: jbl-spotify-web
+    init: true
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+    networks:
+      jbl_lan:
+        ipv4_address: 10.11.30.50
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
+    environment:
+      - TZ=Asia/Shanghai
+      - CONTAINER_NET_MODE=macvlan
+      - HOST_ROUTER_IP=10.11.30.1
+      - WEB_HOST=0.0.0.0
+      - WEB_PORT=8095
+      - WEB_ENABLE_PORT_80=1
+      - JBL_IP=10.11.30.239
+      - DEFAULT_PROXY_MODE=http
+      - DEFAULT_PROXY_HOST=10.11.30.131
+      - DEFAULT_PROXY_PORT=6152
+      - DEFAULT_GATEWAY=10.11.30.1
+      - FALLBACK_GATEWAY=10.11.30.1
+    volumes:
+      - ./data:/app/data
+
+networks:
+  jbl_lan:
+    name: jbl_lan_macvlan
+    driver: macvlan
+    driver_opts:
+      parent: jbl-nic
+    ipam:
+      config:
+        - subnet: 10.11.30.0/24
+          gateway: 10.11.30.1

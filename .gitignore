@@ -1,0 +1,22 @@
+# Runtime state, credentials, TLS keys & caches (NEVER commit)
+data/
+run/
+*.pem
+*.key
+.env
+.env.*
+tls_config.json
+soloist_config.json
+wifi_share.json
+network.json
+state.json
+state.json.bak
+track_meta_cache.json
+shared_queue.json
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tar.gz
+*.b64
