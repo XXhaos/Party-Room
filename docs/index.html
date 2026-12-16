@@ -17,10 +17,16 @@
       --border: rgba(255, 255, 255, 0.09);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-    html, body {
+    html {
+      width: 100%;
+      background-color: var(--bg);
+    }
+    body {
+      width: 100%;
       min-height: 100vh;
       min-height: 100dvh;
-      background: radial-gradient(circle at 50% 0%, rgba(30, 215, 96, 0.16), transparent 52%), var(--bg);
+      background: radial-gradient(760px circle at 50% 0%, rgba(30, 215, 96, 0.14), transparent 65%), var(--bg);
+      background-repeat: no-repeat;
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Helvetica Neue", sans-serif;
       display: flex;
