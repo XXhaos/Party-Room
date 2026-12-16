@@ -158,10 +158,12 @@
       justify-content: center;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
     }
-    .wifi-qr-box svg {
+    .wifi-qr-box svg,
+    .wifi-qr-box img {
       width: 100%;
       height: 100%;
       display: block;
+      border-radius: 6px;
     }
     .wifi-qr-cap {
       margin-top: 8px;
@@ -358,7 +360,7 @@
     </button>
 
     <div id="steps-box" class="steps">
-      <div>① <a id="wifi-connect-link" class="connect-link" href="#connect-wifi" onclick="handleQuickConnectLink(event)">点此连接 Wi-Fi「家里 Wi-Fi」（自动复制密码并拉起连接） ↗</a></div>
+      <div id="step-1-line">① 复制上方密码到系统 <strong>Wi-Fi</strong> 连接，或长按 / 扫码识别上方二维码一键加入；</div>
       <div style="margin-top:4px;">② 连上后<strong>切回本页面</strong>，系统会自动跳入 Party Room 点歌界面。</div>
     </div>
 
@@ -2020,7 +2022,7 @@ return qrcode;
         return 'WIFI:T:' + t + ';S:' + escapeZxingWifi(ssid) + ';P:' + escapeZxingWifi(pwd) + ';;';
       }
 
-      function renderWifiQrSvg(payload) {
+      function renderWifiQrImg(payload) {
         var box = document.getElementById('wifi-qr-svg');
         if (!payload || typeof window.qrcode !== 'function' || !box) return false;
         try {
@@ -2030,10 +2032,33 @@ return qrcode;
           var qr = qrcode(0, 'M');
           qr.addData(payload);
           qr.make();
-          box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 1, scalable: true });
+          var count = qr.getModuleCount();
+          var margin = 2;
+          var cell = 10;
+          var size = (count + margin * 2) * cell;
+          var canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          var ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, size, size);
+          ctx.fillStyle = '#000000';
+          for (var r = 0; r < count; r++) {
+            for (var c = 0; c < count; c++) {
+              if (qr.isDark(r, c)) {
+                ctx.fillRect((c + margin) * cell, (r + margin) * cell, cell, cell);
+              }
+            }
+          }
+          var img = document.createElement('img');
+          img.src = canvas.toDataURL('image/png');
+          img.alt = 'Wi-Fi QR Code';
+          box.innerHTML = '';
+          box.appendChild(img);
           return true;
         } catch (e) {
-          return false;
+          box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 1, scalable: true });
+          return true;
         }
       }
 
@@ -2058,12 +2083,26 @@ return qrcode;
       document.getElementById('direct-primary').href = targetUrl + '/';
       document.getElementById('direct-fallback').href = fallbackUrl + '/';
 
+      var ua = navigator.userAgent || '';
+      var isAndroid = /Android/i.test(ua);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua);
+      var isMicroMessenger = /MicroMessenger/i.test(ua);
+
       if (cfg.s) {
         document.getElementById('ssid-val').textContent = cfg.s;
-        document.getElementById('wifi-qr-cap').textContent = '扫码 / 截图识别一键连接「' + cfg.s + '」';
-        document.getElementById('wifi-connect-link').textContent = '点此连接 Wi-Fi「' + cfg.s + '」（自动复制密码并拉起连接） ↗';
+        document.getElementById('wifi-qr-cap').textContent = '长按 / 扫码一键加入「' + cfg.s + '」';
+        var s1 = document.getElementById('step-1-line');
+        if (isAndroid && !isMicroMessenger) {
+          s1.innerHTML = '① <a class="connect-link" href="#connect-wifi" onclick="handleQuickConnectLink(event)">点此自动复制密码并打开系统 Wi-Fi 设置连接「' + cfg.s + '」 ↗</a>';
+        } else if (isMicroMessenger) {
+          s1.innerHTML = '① <strong>长按上方二维码</strong>选「识别图中二维码」，或复制密码去系统 Wi-Fi 连接 <strong>「' + cfg.s + '」</strong>；';
+        } else if (isIOS) {
+          s1.innerHTML = '① 长按上方二维码<strong>存储到“照片”</strong>点右下角扫码标即可弹出系统加入确认，或复制密码到设置连接 <strong>「' + cfg.s + '」</strong>；';
+        } else {
+          s1.innerHTML = '① 用手机相机直接扫上方二维码弹出系统一键加入，或复制密码连接 <strong>「' + cfg.s + '」</strong>；';
+        }
         var wifiPayload = buildWifiQrPayload(cfg.s, cfg.t, cfg.p);
-        if (!renderWifiQrSvg(wifiPayload)) {
+        if (!renderWifiQrImg(wifiPayload)) {
           document.getElementById('wifi-qr-wrap').style.display = 'none';
         }
       } else {
@@ -2077,9 +2116,6 @@ return qrcode;
       if (!cfg.p || String(cfg.t).toUpperCase() === 'NOPASS') {
         document.getElementById('pwd-row').style.display = 'none';
         document.getElementById('copy-pwd-btn').style.display = 'none';
-        if (cfg.s) {
-          document.getElementById('wifi-connect-link').textContent = '点此打开系统 Wi-Fi 连接「' + cfg.s + '」 ↗';
-        }
       }
 
       window.togglePwd = function () {
