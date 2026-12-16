@@ -1606,24 +1606,32 @@ class CoverImageCache:
         }
         result: tuple[str, bytes] | None = None
         try:
-            # Attempt 1: Warm configured proxy connection pool
-            with contextlib.suppress(Exception):
-                sess, hp = await self._get_catalog_session_cb()
-                async with sess.get(
-                    target_url,
-                    proxy=hp,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=6.5),
-                ) as resp:
-                    if resp.status == 200:
-                        body = await resp.read()
-                        if 64 <= len(body) <= 4 * 1024 * 1024:
-                            ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
-                            if not ct.startswith("image/"):
-                                ct = "image/jpeg"
-                            result = (ct, body)
+            # Attempts 1 & 2: Warm configured proxy connection pool (with retry on stale keep-alive reset)
+            for attempt in range(2):
+                if result is not None:
+                    break
+                try:
+                    sess, hp = await self._get_catalog_session_cb()
+                    async with sess.get(
+                        target_url,
+                        proxy=hp,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=9.0, connect=3.5),
+                    ) as resp:
+                        if resp.status == 200:
+                            body = await resp.read()
+                            if 64 <= len(body) <= 4 * 1024 * 1024:
+                                ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                                if not ct.startswith("image/"):
+                                    ct = "image/jpeg"
+                                result = (ct, body)
+                        elif resp.status in (400, 403, 404):
+                            break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(0.08)
 
-            # Attempt 2: Direct HTTP fallback if proxy path timed out or was unneeded
+            # Attempt 3: Direct HTTP fallback if proxy path timed out or was unneeded
             if result is None:
                 direct_sess = self._get_direct_session_cb()
                 if direct_sess is not None:
@@ -1631,7 +1639,7 @@ class CoverImageCache:
                         async with direct_sess.get(
                             target_url,
                             headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=4.5),
+                            timeout=aiohttp.ClientTimeout(total=6.0, connect=3.0),
                         ) as resp:
                             if resp.status == 200:
                                 body = await resp.read()
@@ -1691,6 +1699,33 @@ class CoverImageCache:
         if prewarm and (missing_hi or missing_lo):
             self.enqueue_prewarm(missing_hi, missing_lo)
         return rewritten
+
+    async def await_home_above_fold_warm(self, home_obj: dict[str, Any], timeout: float = 5.0) -> None:
+        """Ensure all above-the-fold Home covers are already in RAM before background SWR swap."""
+        targets: list[tuple[str, str]] = []
+        for it in (home_obj.get("shortcuts") or [])[:8]:
+            if isinstance(it, dict) and it.get("image_url"):
+                u = self.unwrap_url(str(it["image_url"]))
+                if self.is_allowed_url(u):
+                    iid = self.compute_id(u)
+                    if not self.is_cached_fast(iid):
+                        targets.append((iid, u))
+        for sec in (home_obj.get("sections") or [])[:2]:
+            if isinstance(sec, dict):
+                for it in (sec.get("items") or [])[:8]:
+                    if isinstance(it, dict) and it.get("image_url"):
+                        u = self.unwrap_url(str(it["image_url"]))
+                        if self.is_allowed_url(u):
+                            iid = self.compute_id(u)
+                            if not self.is_cached_fast(iid):
+                                targets.append((iid, u))
+        if not targets:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                asyncio.gather(*(self.fetch_and_cache(iid, u) for iid, u in targets), return_exceptions=True),
+                timeout=timeout,
+            )
 
 
 class Orchestrator:
@@ -3208,7 +3243,9 @@ class Orchestrator:
     async def _refresh_home_bg(self, facet: str) -> None:
         facet = _normalize_home_facet(facet)
         try:
-            await self._fetch_and_store_spotify_home(facet, force_refresh=True)
+            res = await self._fetch_and_store_spotify_home(facet, force_refresh=True)
+            if isinstance(res, dict):
+                await self.img_cache.await_home_above_fold_warm(res, timeout=5.0)
         except Exception as exc:
             log.debug("Background Home SWR refresh skipped (%s): %s", facet, exc)
         finally:
@@ -3560,9 +3597,105 @@ def _prewarm_logo_assets_sync() -> None:
     build_apple_touch_icon_png(180)
 
 
-SERVICE_WORKER_JS = """const IMG_CACHE_NAME = 'party-img-v1';
+SERVICE_WORKER_JS = """const IMG_CACHE_NAME = 'party-img-v2';
 const MAX_ENTRIES = 420;
+const MAX_NET_CONCURRENCY = 6;
+const inflight = new Map();
+let activeNetCount = 0;
+const netWaitQueue = [];
+
+function acquireNetSlot() {
+  if (activeNetCount < MAX_NET_CONCURRENCY) {
+    activeNetCount++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => netWaitQueue.push(resolve));
+}
+
+function releaseNetSlot() {
+  if (netWaitQueue.length > 0) {
+    const next = netWaitQueue.shift();
+    next();
+  } else {
+    activeNetCount = Math.max(0, activeNetCount - 1);
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+let pruneScheduled = false;
+async function trimCacheEntries(cache) {
+  if (pruneScheduled) return;
+  pruneScheduled = true;
+  try {
+    const keys = await cache.keys();
+    if (keys.length > MAX_ENTRIES + 40) {
+      const drop = keys.length - MAX_ENTRIES;
+      for (let i = 0; i < drop; i++) {
+        await cache.delete(keys[i]);
+      }
+    }
+  } catch (_) {
+  } finally {
+    pruneScheduled = false;
+  }
+}
+
+async function fetchCoverBytesSingleFlight(urlObj, cache, keyReq) {
+  const mapKey = urlObj.origin + urlObj.pathname;
+  if (inflight.has(mapKey)) {
+    return inflight.get(mapKey);
+  }
+
+  const task = (async () => {
+    await acquireNetSlot();
+    try {
+      const targetHref = urlObj.href;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          await sleep(attempt === 1 ? 95 : 240);
+        }
+        try {
+          const fetchOpts = attempt === 0
+            ? { credentials: 'same-origin' }
+            : { cache: 'reload', credentials: 'same-origin' };
+          const resp = await fetch(targetHref, fetchOpts);
+          if (resp && resp.status === 200) {
+            const ct = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+            if (ct.startsWith('image/')) {
+              const bytes = await resp.arrayBuffer();
+              if (bytes && bytes.byteLength >= 64) {
+                const toCache = new Response(bytes, {
+                  status: 200,
+                  headers: {
+                    'Content-Type': ct,
+                    'Cache-Control': 'public, max-age=604800, immutable',
+                  },
+                });
+                cache.put(keyReq, toCache).then(() => trimCacheEntries(cache)).catch(() => {});
+                return { ok: true, bytes, ct };
+              }
+            }
+          } else if (resp && resp.status >= 400 && resp.status < 500) {
+            break;
+          }
+        } catch (_) {}
+      }
+      return { ok: false };
+    } finally {
+      releaseNetSlot();
+      inflight.delete(mapKey);
+    }
+  })();
+
+  inflight.set(mapKey, task);
+  return task;
+}
+
 self.addEventListener('install', () => { self.skipWaiting(); });
+
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const names = await caches.keys();
@@ -3574,30 +3707,56 @@ self.addEventListener('activate', (event) => {
     await self.clients.claim();
   })());
 });
+
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || data.type !== 'WARM_IMGS' || !Array.isArray(data.urls)) return;
+  event.waitUntil((async () => {
+    const cache = await caches.open(IMG_CACHE_NAME);
+    for (const raw of data.urls.slice(0, 60)) {
+      try {
+        const u = new URL(raw, self.location.origin);
+        if (u.origin !== self.location.origin || !u.pathname.startsWith('/img/')) continue;
+        const keyReq = new Request(u.origin + u.pathname);
+        const hit = await cache.match(keyReq);
+        if (!hit) {
+          await fetchCoverBytesSingleFlight(u, cache, keyReq);
+        }
+      } catch (_) {}
+    }
+  })());
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || !url.pathname.startsWith('/img/')) return;
+
   event.respondWith((async () => {
     const cache = await caches.open(IMG_CACHE_NAME);
     const keyReq = new Request(url.origin + url.pathname);
     const hit = await cache.match(keyReq);
     if (hit) return hit;
-    const resp = await fetch(req);
-    if (resp && resp.status === 200) {
-      const clone = resp.clone();
-      cache.put(keyReq, clone).then(async () => {
-        const keys = await cache.keys();
-        if (keys.length > MAX_ENTRIES + 40) {
-          const drop = keys.length - MAX_ENTRIES;
-          for (let i = 0; i < drop; i++) {
-            await cache.delete(keys[i]);
-          }
-        }
-      }).catch(() => {});
+
+    const res = await fetchCoverBytesSingleFlight(url, cache, keyReq);
+    if (res && res.ok) {
+      return new Response(res.bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': res.ct,
+          'Cache-Control': 'public, max-age=604800, immutable',
+        },
+      });
     }
-    return resp;
+
+    const upstream = url.searchParams.get('u');
+    if (upstream && /^https:\\/\\/([a-z0-9-]+\\.)*(scdn\\.co|spotifycdn\\.com)\\//i.test(upstream)) {
+      try {
+        return await fetch(upstream, { mode: 'no-cors' });
+      } catch (_) {}
+    }
+    return new Response('cover unavailable', { status: 502 });
   })());
 });
 """
@@ -4212,7 +4371,7 @@ def create_app(orch: Orchestrator) -> web.Application:
 async def _run_server() -> None:
     orch = Orchestrator()
     app = create_app(orch)
-    runner = web.AppRunner(app, access_log=None)
+    runner = web.AppRunner(app, access_log=None, keepalive_timeout=75.0)
     await runner.setup()
 
     sites: list[web.TCPSite] = []

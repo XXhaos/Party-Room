@@ -2553,7 +2553,7 @@
               <div id="np-stage-body" class="np-stage-body" data-mode="split">
                 <div class="np-cover-col">
                   <div class="np-hero-art-wrap">
-                    <img id="np-stage-cover" class="np-hero-art" src="" alt="" />
+                    <img id="np-stage-cover" class="np-hero-art" src="" onerror="onCoverErr(this)" alt="" />
                   </div>
                   <div class="np-hero-meta">
                     <div id="np-stage-title" class="np-hero-title">尚未播放曲目</div>
@@ -2581,7 +2581,7 @@
               <span>正在音响播放</span>
               <span id="np-side-state" style="color:var(--green);">AirPlay 2</span>
             </div>
-            <img id="side-np-cover" class="np-big-cover" src="" alt="" />
+            <img id="side-np-cover" class="np-big-cover" src="" onerror="onCoverErr(this)" alt="" />
             <div>
               <div id="side-np-title" class="np-showcase-title">尚未播放曲目</div>
               <div id="side-np-artist" class="np-showcase-artist">从左侧或首页点击任意音乐立即开播</div>
@@ -2623,7 +2623,7 @@
            onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleNowPlayingStage('split');}"
            title="点击展开专辑大封面与实时歌词">
         <div class="pf-cover-wrap">
-          <img id="pf-cover" class="pf-cover" src="" alt="" />
+          <img id="pf-cover" class="pf-cover" src="" onerror="onCoverErr(this)" alt="" />
           <span class="pf-expand-badge" aria-hidden="true">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M3.5 10.2 8 5.7l4.5 4.5"/>
@@ -2713,7 +2713,7 @@
   <!-- ============ MOBILE FLOATING MINI-PLAYER CAPSULE (<= 860px) ============ -->
   <div id="mob-mini-player" class="mob-mini-player" role="region" aria-label="迷你播放条，点击或上滑展开全屏播放器">
     <div class="mob-mini-left">
-      <img id="mob-mini-cover" class="mob-mini-cover" src="" alt="" />
+      <img id="mob-mini-cover" class="mob-mini-cover" src="" onerror="onCoverErr(this)" alt="" />
       <div class="mob-mini-meta">
         <div class="mob-mini-title-row">
           <span id="mob-mini-title" class="mob-mini-title">未在播放</span>
@@ -2767,7 +2767,7 @@
 
     <div id="mob-np-art-stage" class="mob-np-art-stage">
       <div id="mob-np-art-wrap" class="mob-np-art-wrap" title="点击切换实时歌词">
-        <img id="mob-np-art" class="mob-np-art" src="" alt="" />
+        <img id="mob-np-art" class="mob-np-art" src="" onerror="onCoverErr(this)" alt="" />
         <span class="mob-art-lyrics-hint">🎤 歌词</span>
       </div>
       <div id="mob-np-lyrics-box" class="mob-np-lyrics-box" data-no-sheet-drag="1">
@@ -3040,11 +3040,62 @@
       rightOpen: true,
     };
 
+    function setCoverImgSrc(el, coverUrl) {
+      if (!el) return;
+      const next = coverUrl || FALLBACK_COVER;
+      if (el.dataset.origCover !== next || (el.getAttribute('src') === FALLBACK_COVER && next !== FALLBACK_COVER)) {
+        el.dataset.origCover = next;
+        el.dataset.errStep = '0';
+        el.src = next;
+      }
+    }
+
+    function onCoverErr(img) {
+      if (!img) return;
+      const curSrc = img.getAttribute('src') || '';
+      if (curSrc === FALLBACK_COVER) return;
+      if (!img.dataset.origCover && curSrc) {
+        img.dataset.origCover = curSrc;
+      }
+      const orig = img.dataset.origCover || curSrc;
+      const step = Number(img.dataset.errStep || '0');
+
+      // Attempts 1 & 2: Retry local LAN cache endpoint (/img/<sha1>) with fresh socket query
+      if (step < 2 && orig.startsWith('/img/')) {
+        img.dataset.errStep = String(step + 1);
+        const delay = step === 0 ? 160 : 450;
+        window.setTimeout(() => {
+          if (!img.isConnected) return;
+          const sep = orig.includes('?') ? '&' : '?';
+          img.src = `${orig}${sep}_r=${step + 1}_${Date.now() % 10000}`;
+        }, delay);
+        return;
+      }
+
+      // Attempt 3: Unwrap ?u=<https://i.scdn.co/...> and load directly from official Spotify CDN
+      if (step < 3 && orig.startsWith('/img/')) {
+        img.dataset.errStep = '3';
+        try {
+          const uParam = new URL(orig, location.origin).searchParams.get('u');
+          if (uParam && /^https:\/\/([a-z0-9-]+\.)*(scdn\.co|spotifycdn\.com)\//i.test(uParam)) {
+            img.src = uParam;
+            return;
+          }
+        } catch (_) {}
+      }
+
+      // Final fallback only after 2 local LAN retries + direct Spotify CDN all failed
+      img.dataset.errStep = '4';
+      img.src = FALLBACK_COVER;
+    }
+
     if (!(window.__PARTY_BOOT__ && window.__PARTY_BOOT__.snapshot && window.__PARTY_BOOT__.snapshot.status && window.__PARTY_BOOT__.snapshot.status.track && window.__PARTY_BOOT__.snapshot.status.track.album_cover_url)) {
       document.getElementById('pf-cover').src = FALLBACK_COVER;
       document.getElementById('side-np-cover').src = FALLBACK_COVER;
-      document.getElementById('mob-mini-cover').src = FALLBACK_COVER;
-      document.getElementById('mob-np-art').src = FALLBACK_COVER;
+      if (window.innerWidth <= 860) {
+        document.getElementById('mob-mini-cover').src = FALLBACK_COVER;
+        document.getElementById('mob-np-art').src = FALLBACK_COVER;
+      }
     }
     document.body.dataset.stageView = 'home';
     document.body.dataset.mobPane = 'home';
@@ -3408,19 +3459,18 @@
 
       document.getElementById('pf-title').textContent = title;
       document.getElementById('pf-artist').textContent = artists;
-      const pfCovEl = document.getElementById('pf-cover');
-      if (pfCovEl.getAttribute('src') !== cover) pfCovEl.src = cover;
+      setCoverImgSrc(document.getElementById('pf-cover'), cover);
 
       document.getElementById('side-np-title').textContent = title;
       document.getElementById('side-np-artist').textContent = artists + (tr.album_name ? ` · ${tr.album_name}` : '');
-      const sideCovEl = document.getElementById('side-np-cover');
-      if (sideCovEl.getAttribute('src') !== cover) sideCovEl.src = cover;
+      setCoverImgSrc(document.getElementById('side-np-cover'), cover);
 
       document.getElementById('np-stage-title').textContent = title;
       document.getElementById('np-stage-artist').textContent = artists + (tr.album_name ? ` · ${tr.album_name}` : '');
       const npStageCov = document.getElementById('np-stage-cover');
-      if (npStageCov.getAttribute('src') !== cover) {
-        npStageCov.src = cover;
+      npStageCov.dataset.deferredCover = cover;
+      if (state.stageView === 'nowplaying') {
+        setCoverImgSrc(npStageCov, cover);
       }
       const npStageBadge = document.getElementById('np-stage-badge');
       npStageBadge.textContent = (tr.codec === 'flac' || state.bridge?.flac_enabled !== false)
@@ -3751,6 +3801,12 @@
       document.getElementById('view-context').style.display = (view === 'context') ? 'block' : 'none';
       document.getElementById('view-search').style.display = (view === 'search') ? 'block' : 'none';
       document.getElementById('view-nowplaying').style.display = (view === 'nowplaying') ? 'block' : 'none';
+      if (view === 'nowplaying') {
+        const npStageCov = document.getElementById('np-stage-cover');
+        if (npStageCov && npStageCov.dataset.deferredCover) {
+          setCoverImgSrc(npStageCov, npStageCov.dataset.deferredCover);
+        }
+      }
       document.getElementById('home-nav-btn').classList.toggle('active', view === 'home');
       document.getElementById('pf-left-trigger')?.classList.toggle('np-open', view === 'nowplaying');
       document.getElementById('lyrics-toggle-btn')?.classList.toggle('active', view === 'nowplaying');
@@ -3932,7 +3988,7 @@
         <div class="short-card"
              onmouseenter="setStageTint('${esc(it.color || '')}')"
              onclick="${clickAction}">
-          <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" ${prioAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
+          <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" ${prioAttr} onerror="onCoverErr(this)" alt="" />
           <div class="short-title">${esc(it.name)}</div>
           <button class="hover-play-fab" onclick="event.stopPropagation(); playUri('${esc(it.uri)}')" title="立即播放 ${esc(it.name)}">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
@@ -3982,7 +4038,7 @@
       return `
         <div class="sp-card" onclick="${clickAction}">
           <div class="sp-cover-wrap">
-            <img class="sp-cover ${it.is_round ? 'round' : ''}" src="${esc(it.image_url || FALLBACK_COVER)}" ${loadAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
+            <img class="sp-cover ${it.is_round ? 'round' : ''}" src="${esc(it.image_url || FALLBACK_COVER)}" ${loadAttr} onerror="onCoverErr(this)" alt="" />
             <button class="card-play-fab" onclick="event.stopPropagation(); playUri('${esc(it.uri)}')" title="立即播放">
               <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
             </button>
@@ -4024,7 +4080,7 @@
       const typeLabel = uri.includes(':album:') ? '专辑' : uri.includes(':artist:') ? '艺人' : '歌单';
       document.getElementById('ctx-hero-box').innerHTML = `
         <div class="ctx-hero">
-          <img class="ctx-hero-cover" src="${esc(img || FALLBACK_COVER)}" alt="" />
+          <img class="ctx-hero-cover" src="${esc(img || FALLBACK_COVER)}" onerror="onCoverErr(this)" alt="" />
           <div class="ctx-hero-info">
             <div class="ctx-hero-type">${typeLabel}</div>
             <h1 class="ctx-hero-title">${esc(name)}</h1>
@@ -4096,7 +4152,7 @@
         <div class="sp-track-row ${isCur ? 'playing' : ''}" data-uri="${esc(t.uri)}" onclick="${onClickJs}">
           <div class="sp-track-num">${isCur ? '♪' : num}</div>
           <div class="sp-track-main">
-            <img class="sp-track-cover" src="${esc(t.album_cover_url || FALLBACK_COVER)}" loading="lazy" alt="" />
+            <img class="sp-track-cover" src="${esc(t.album_cover_url || FALLBACK_COVER)}" loading="lazy" decoding="async" onerror="onCoverErr(this)" alt="" />
             <div class="sp-track-titles">
               <div class="sp-track-title">${esc(t.name)}</div>
               <div class="sp-track-artist">${esc(artists)}<span class="mob-track-dur"> · ${fmtMs(t.duration)}</span></div>
@@ -5042,7 +5098,7 @@
                      data-name="${esc(name)}"
                      title="点击跳到这首播放，按住左侧 ⠿ 拖动调整顺序">
                   <span class="q-drag-handle" data-q-handle="1" role="button" aria-label="按住上下拖动排序" title="按住上下拖动重排序">⠿</span>
-                  <img class="mini-queue-cover" src="${esc(cover)}" ${qLoadAttr} onerror="if(this.src!==FALLBACK_COVER)this.src=FALLBACK_COVER" alt="" />
+                  <img class="mini-queue-cover" src="${esc(cover)}" ${qLoadAttr} onerror="onCoverErr(this)" alt="" />
                   <div class="mini-queue-meta">
                     <div class="mini-queue-name">${esc(name)}</div>
                     <div class="mini-queue-sub">${esc(artists)}</div>
@@ -5473,6 +5529,7 @@
       }
 
       function updateAccentFromCover(coverUrl, seedText) {
+        if (!isMobileViewport()) return;
         if (!coverUrl || coverUrl.startsWith('data:image/svg+xml')) {
           applyAccentColors({ mini: '28, 48, 38', glow: '30, 165, 82' });
           _lastExtractedCover = coverUrl || '';
@@ -5997,7 +6054,7 @@
         const miniTitle = document.getElementById('mob-mini-title');
         const miniArtist = document.getElementById('mob-mini-artist');
         const miniBadge = document.getElementById('mob-mini-badge');
-        if (miniCover && miniCover.getAttribute('src') !== cover) miniCover.src = cover;
+        if (miniCover && isMobileViewport()) setCoverImgSrc(miniCover, cover);
         if (miniTitle) miniTitle.textContent = title;
         if (miniArtist) {
           miniArtist.textContent = tr
@@ -6021,7 +6078,7 @@
         const qualPill = document.getElementById('mob-np-qual-pill');
 
         if (npArt) {
-          if (npArt.getAttribute('src') !== cover) npArt.src = cover;
+          if (isMobileViewport()) setCoverImgSrc(npArt, cover);
           npArt.classList.toggle('playing', playing);
         }
         if (npTitle) npTitle.textContent = tr ? title : '尚未播放曲目';
@@ -6119,7 +6176,9 @@
 
       window.addEventListener('resize', () => {
         syncNavOffset();
-        if (!isMobileViewport() && _sheetOpen) {
+        if (isMobileViewport()) {
+          syncAllUI();
+        } else if (_sheetOpen) {
           closeFullPlayer();
         }
       });
@@ -6589,7 +6648,25 @@
 
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+        navigator.serviceWorker.register('/sw.js?v=2', { scope: '/' })
+          .then(() => navigator.serviceWorker.ready)
+          .then((reg) => {
+            const active = reg && reg.active;
+            if (!active) return;
+            const seen = new Set();
+            const urls = [];
+            document.querySelectorAll('img[src^="/img/"]').forEach((img) => {
+              const s = img.getAttribute('src');
+              if (s && !seen.has(s)) {
+                seen.add(s);
+                urls.push(s);
+              }
+            });
+            if (urls.length) {
+              active.postMessage({ type: 'WARM_IMGS', urls: urls.slice(0, 60) });
+            }
+          })
+          .catch(() => {});
       }, { once: true });
     }
   </script>
