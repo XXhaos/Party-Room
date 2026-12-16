@@ -2427,7 +2427,7 @@
       </div>
 
       <div class="topbar-right">
-        <button id="quality-btn" class="top-pill flac-on" onclick="toggleQuality()" title="切换官方 Soloist 拉流音质（FLAC 真无损 / 320k 极速）">
+        <button id="quality-btn" class="top-pill flac-on" onclick="toggleQuality()" title="切换音质（无损 FLAC / 320kbps）">
           💎 FLAC<span class="desk-only-inline"> 无损</span>
         </button>
         <button id="net-btn" class="top-pill" onclick="openNetModal()" title="查看网络健康度或修改代理与网关">
@@ -2558,7 +2558,7 @@
                   <div class="np-hero-meta">
                     <div id="np-stage-title" class="np-hero-title">尚未播放曲目</div>
                     <div id="np-stage-artist" class="np-hero-sub">点击任意歌曲在 JBL 音响播放</div>
-                    <div id="np-stage-badge" class="lossless-tag" style="margin-top:10px; display:inline-flex;">💎 官方 Soloist 无损 FLAC</div>
+                    <div id="np-stage-badge" class="lossless-tag" style="margin-top:10px; display:inline-flex;">💎 无损 FLAC</div>
                   </div>
                 </div>
 
@@ -2779,7 +2779,7 @@
       <div class="mob-np-titles">
         <div id="mob-np-title" class="mob-np-title">尚未播放曲目</div>
         <div id="mob-np-artist" class="mob-np-artist">从首页或搜索点选音乐立即开播</div>
-        <div id="mob-np-codec-tag" class="mob-np-codec-tag">💎 官方 Soloist 无损 FLAC · AirPlay 2 直通</div>
+        <div id="mob-np-codec-tag" class="mob-np-codec-tag">💎 无损 FLAC</div>
       </div>
     </div>
 
@@ -3424,21 +3424,21 @@
       }
       const npStageBadge = document.getElementById('np-stage-badge');
       npStageBadge.textContent = (tr.codec === 'flac' || state.bridge?.flac_enabled !== false)
-        ? '💎 官方 Soloist 无损 FLAC · AirPlay 2 直通'
-        : '⚡ 官方 Soloist 320kbps · AirPlay 2 直通';
+        ? '💎 无损 FLAC'
+        : '⚡ 320kbps';
 
       const pfQual = document.getElementById('pf-quality');
       const sideBadge = document.getElementById('side-np-badge');
       if (tr.codec === 'flac' || state.bridge?.flac_enabled !== false) {
         pfQual.style.display = 'block';
-        pfQual.textContent = '无损';
+        pfQual.textContent = '无损 FLAC';
         sideBadge.style.display = 'inline-flex';
-        sideBadge.textContent = '💎 官方 Soloist 无损 FLAC · AirPlay 2 直通';
+        sideBadge.textContent = '💎 无损 FLAC';
       } else {
         pfQual.style.display = 'block';
-        pfQual.textContent = '极高音质 320k';
+        pfQual.textContent = '320kbps';
         sideBadge.style.display = 'inline-flex';
-        sideBadge.textContent = '⚡ 官方 Soloist 320kbps · AirPlay 2 直通';
+        sideBadge.textContent = '⚡ 320kbps';
       }
 
       document.getElementById('shuffle-btn').classList.toggle('active', !!st.shuffle_context);
@@ -4493,7 +4493,7 @@
         state.bridge.flac_enabled = !!res.flac_enabled;
         renderHeaderAndAuth();
         renderNowPlaying();
-        const modeTxt = res.flac_enabled ? '💎 已切换为官方 FLAC 无损模式' : '⚡ 已切换为 320k 极速模式';
+        const modeTxt = res.flac_enabled ? '💎 已切换为无损 FLAC' : '⚡ 已切换为 320kbps';
         toast(res.resumed ? `${modeTxt}（已无缝续播）` : modeTxt);
       } catch (e) {
         state.switchingQuality = false;
@@ -6032,8 +6032,8 @@
         }
         if (npCodec) {
           npCodec.textContent = flacOn
-            ? '💎 官方 Soloist 无损 FLAC · AirPlay 2 直通'
-            : '⚡ 官方 Soloist 320kbps · AirPlay 2 直通';
+            ? '💎 无损 FLAC'
+            : '⚡ 320kbps';
         }
         if (qualPill && !state.switchingQuality) {
           qualPill.textContent = flacOn ? '💎 FLAC' : '⚡ 320k';
