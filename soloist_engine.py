@@ -249,6 +249,7 @@ class SoloistEngine:
         on_auto_advance_cb: Callable[[str, str, str, str], Awaitable[bool]] | None = None,
         lookup_track_cb: Callable[[str], dict[str, Any] | None] | None = None,
         remember_track_cb: Callable[[str, dict[str, Any]], None] | None = None,
+        on_track_history_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.root_data_dir = data_dir
         self.config_path = data_dir / "soloist_config.json"
@@ -265,8 +266,15 @@ class SoloistEngine:
         self._on_auto_advance = on_auto_advance_cb
         self._lookup_track = lookup_track_cb
         self._remember_track = remember_track_cb
+        self._on_track_history = on_track_history_cb
         self.bridge = bridge
-        self._last_manual_cmd_mono: float = 0.0
+        self._last_manual_cmd_mono: float = -100.0
+        self._last_auto_intercept_mono: float = -100.0
+        self._manual_cmd_kind: str = ""
+        self._manual_target_uri: str = ""
+        self._fast_fail_skip_streak: int = 0
+        self._suppress_broadcast_depth: int = 0
+        self._delayed_q_task: asyncio.Task[None] | None = None
 
         self.api_key: str = ""
         self.consent: bool = False
@@ -377,6 +385,35 @@ class SoloistEngine:
     def is_configured(self) -> bool:
         return bool(self.api_key and self.consent)
 
+    @property
+    def ws_ready_and_authed(self) -> bool:
+        return bool(self._ws and not self._ws.closed and self.logged_in)
+
+    @contextlib.contextmanager
+    def suppress_broadcast(self):
+        self._suppress_broadcast_depth += 1
+        try:
+            yield
+        finally:
+            self._suppress_broadcast_depth = max(0, self._suppress_broadcast_depth - 1)
+
+    async def _emit_state_change(self) -> None:
+        if self._suppress_broadcast_depth <= 0:
+            await self._on_state_change()
+
+    def _schedule_delayed_queue_refresh(self, delay_s: float = 0.48) -> None:
+        if self._delayed_q_task and not self._delayed_q_task.done():
+            self._delayed_q_task.cancel()
+
+        async def _later() -> None:
+            await asyncio.sleep(delay_s)
+            if self._ws and not self._ws.closed:
+                with contextlib.suppress(Exception):
+                    await self.send_cmd("get_queue", limit=50)
+
+        with contextlib.suppress(RuntimeError):
+            self._delayed_q_task = asyncio.get_running_loop().create_task(_later())
+
     async def start(self) -> None:
         self.shutting_down = False
         self.sync_session_backup()
@@ -415,6 +452,11 @@ class SoloistEngine:
         if flac == self.flac_enabled:
             return
         self.flac_enabled = flac
+        if isinstance(self.current_track, dict):
+            cu = str(self.current_track.get("uri") or "")
+            is_spoken = cu.startswith(("spotify:episode:", "spotify:chapter:"))
+            self.current_track["codec"] = "ogg" if is_spoken else ("flac" if self.flac_enabled else "ogg")
+            self.current_track["bitrate"] = 320 if (not self.flac_enabled or is_spoken) else 1000
         self.save_config()
         await asyncio.to_thread(
             write_soloist_audio_prefs, self.soloist_data_dir, flac_enabled=self.flac_enabled
@@ -427,6 +469,8 @@ class SoloistEngine:
         await self._stop_daemon()
 
     async def _stop_daemon(self) -> None:
+        if self._delayed_q_task and not self._delayed_q_task.done():
+            self._delayed_q_task.cancel()
         if self._ws and not self._ws.closed:
             with contextlib.suppress(Exception):
                 await self._ws.close()
@@ -438,6 +482,10 @@ class SoloistEngine:
                 await asyncio.wait_for(p.wait(), timeout=2.5)
             except TimeoutError:
                 p.kill()
+        self.is_active = False
+        self.logged_in = False
+        if self.playback_status in ("playing", "buffering"):
+            self.playback_status = "stopped"
 
     async def _check_binary_version(self) -> tuple[int, str, int | None]:
         if not self.bin_path.is_file():
@@ -724,8 +772,21 @@ class SoloistEngine:
             t_out.cancel()
             t_gen.cancel()
 
+            was_running_audio = self.playback_status in ("playing", "buffering")
+            self.is_active = False
+            self.logged_in = False
+            if was_running_audio:
+                self.playback_status = "stopped"
+
             if self.shutting_down:
                 break
+
+            if not self._fast_restart:
+                if was_running_audio:
+                    with contextlib.suppress(Exception):
+                        await self.bridge.on_paused_or_stopped()
+                with contextlib.suppress(Exception):
+                    await self._emit_state_change()
 
             if rc == EXIT_CODE_BUILD_EXPIRED:
                 log.warning("Soloist reported 90-day build expiry (code 10); auto-updating from Spotify CDN")
@@ -771,7 +832,7 @@ class SoloistEngine:
                     log.info("Connected to Soloist local WebSocket at %s:%d", addr, port)
                     await self.send_cmd("get_auth_state")
                     await self.send_cmd("get_state")
-                    await self.send_cmd("get_queue", limit=30)
+                    await self.send_cmd("get_queue", limit=50)
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             await self._handle_ws_frame(msg.data)
@@ -837,7 +898,7 @@ class SoloistEngine:
             self.is_active = bool(ev.get("is_active", self.is_active))
             if self.logged_in:
                 self.sync_session_backup()
-            await self._on_state_change()
+            await self._emit_state_change()
             return
 
         if etype == "device_changed":
@@ -848,8 +909,8 @@ class SoloistEngine:
                 await self.bridge.on_paused_or_stopped()
             elif not was_active and self.is_active:
                 asyncio.create_task(self.send_cmd("get_state"))
-                asyncio.create_task(self.send_cmd("get_queue", limit=30))
-            await self._on_state_change()
+                asyncio.create_task(self.send_cmd("get_queue", limit=50))
+            await self._emit_state_change()
             return
 
         if etype in ("playback_state", "playback_changed"):
@@ -859,15 +920,24 @@ class SoloistEngine:
             if isinstance(ev.get("volume"), int) and ev["volume"] != 100:
                 asyncio.create_task(self._pin_unity_volume())
 
-            if isinstance(ev.get("context"), dict) and ev["context"].get("uri"):
-                self.context_uri = str(ev["context"]["uri"])
+            prev_ctx = self.context_uri
+            if "context" in ev:
+                ctx_obj = ev.get("context")
+                self.context_uri = (
+                    str(ctx_obj["uri"])
+                    if (isinstance(ctx_obj, dict) and ctx_obj.get("uri"))
+                    else None
+                )
 
             if isinstance(ev.get("options"), dict):
                 self._apply_options(ev["options"])
 
-            prev_uri = (self.current_track or {}).get("uri")
-            if isinstance(ev.get("item"), dict) and ev["item"].get("uri"):
-                parsed_cur = self._parse_entity_track(ev["item"])
+            prev_track_obj = dict(self.current_track) if isinstance(self.current_track, dict) else None
+            prev_uri = (prev_track_obj or {}).get("uri")
+            ev_item = ev.get("item") if isinstance(ev.get("item"), dict) else None
+            ev_item_uri = str(ev_item.get("uri") or "") if ev_item else ""
+            if ev_item and ev_item_uri:
+                parsed_cur = self._parse_entity_track(ev_item)
                 if self.current_track and prev_uri == parsed_cur["uri"]:
                     parsed_cur = self._merge_track_fields(parsed_cur, self.current_track)
                 self.current_track = parsed_cur
@@ -890,46 +960,103 @@ class SoloistEngine:
             prev_status = self.playback_status
             self.playback_status = new_status
 
+            if new_status == "playing" and self.pos_ms > 1500:
+                self._fast_fail_skip_streak = 0
+
             if self.is_active:
-                manual_recent = (time.monotonic() - self._last_manual_cmd_mono) < 1.2
-                if new_status in ("stopped", "idle") and prev_status in ("playing", "buffering") and not manual_recent:
+                now_m = time.monotonic()
+                manual_elapsed = now_m - self._last_manual_cmd_mono
+                auto_dup_recent = (now_m - self._last_auto_intercept_mono) < 0.85
+                manual_switch_recent = (
+                    manual_elapsed < 1.2
+                    and self._manual_cmd_kind in ("play", "next", "prev", "auto_intercept")
+                )
+                is_gray_track_fast_fail = (
+                    manual_elapsed < 1.2
+                    and self._manual_cmd_kind in ("play", "next")
+                    and bool(self._manual_target_uri)
+                    and ev_item_uri == self._manual_target_uri
+                    and prev_status == "playing"
+                    and self._fast_fail_skip_streak < 3
+                )
+                suppress_ended = (
+                    auto_dup_recent
+                    or (
+                        manual_elapsed < 1.2
+                        and self._manual_cmd_kind != "resume"
+                        and not is_gray_track_fast_fail
+                    )
+                )
+                if new_status in ("stopped", "idle") and prev_status in ("playing", "buffering") and not suppress_ended:
+                    if is_gray_track_fast_fail:
+                        self._fast_fail_skip_streak += 1
                     if self._on_auto_advance:
                         intercepted = await self._on_auto_advance(
                             "track_ended", str(prev_uri or ""), "", str(self.context_uri or "")
                         )
                         if intercepted:
+                            self._last_auto_intercept_mono = time.monotonic()
+                            self._last_manual_cmd_mono = self._last_auto_intercept_mono
+                            self._manual_cmd_kind = "auto_intercept"
                             return
                 if new_uri and prev_uri and new_uri != prev_uri and new_status in ("playing", "buffering"):
-                    if not manual_recent and self._on_auto_advance:
+                    if not manual_switch_recent and not auto_dup_recent and self._on_auto_advance:
                         intercepted = await self._on_auto_advance(
                             "track_changed", str(prev_uri), str(new_uri), str(self.context_uri or "")
                         )
                         if intercepted:
+                            self._last_auto_intercept_mono = time.monotonic()
+                            self._last_manual_cmd_mono = self._last_auto_intercept_mono
+                            self._manual_cmd_kind = "auto_intercept"
                             return
+                    if not manual_switch_recent and self._on_track_history and prev_track_obj:
+                        with contextlib.suppress(Exception):
+                            self._on_track_history(prev_track_obj)
                     await self.bridge.on_track_transition_or_seek(buffering=(new_status == "buffering"))
+                    asyncio.create_task(self.send_cmd("get_queue", limit=50))
                 elif new_status == "buffering":
                     self.bridge.on_buffering()
                 elif new_status == "playing":
                     await self.bridge.on_playing()
+                    if self.context_uri and (self.context_uri != prev_ctx or not self.upcoming_queue):
+                        asyncio.create_task(self.send_cmd("get_queue", limit=50))
                 elif new_status in ("paused", "stopped", "idle") and prev_status in ("playing", "buffering"):
                     await self.bridge.on_paused_or_stopped()
 
-            await self._on_state_change()
+            await self._emit_state_change()
             return
 
         if etype == "track_changed":
             if isinstance(ev.get("item"), dict) and ev["item"].get("uri"):
-                prev_uri = (self.current_track or {}).get("uri")
+                prev_track_obj = dict(self.current_track) if isinstance(self.current_track, dict) else None
+                prev_uri = (prev_track_obj or {}).get("uri")
                 next_tr = self._parse_entity_track(ev["item"])
                 if self.current_track and prev_uri == next_tr["uri"]:
                     next_tr = self._merge_track_fields(next_tr, self.current_track)
-                manual_recent = (time.monotonic() - self._last_manual_cmd_mono) < 1.2
-                if self.is_active and next_tr["uri"] != prev_uri and not manual_recent and self._on_auto_advance:
+                now_m = time.monotonic()
+                manual_switch_recent = (
+                    (now_m - self._last_manual_cmd_mono) < 1.2
+                    and self._manual_cmd_kind in ("play", "next", "prev", "auto_intercept")
+                )
+                auto_dup_recent = (now_m - self._last_auto_intercept_mono) < 0.85
+                if (
+                    self.is_active
+                    and next_tr["uri"] != prev_uri
+                    and not manual_switch_recent
+                    and not auto_dup_recent
+                    and self._on_auto_advance
+                ):
                     intercepted = await self._on_auto_advance(
                         "track_changed", str(prev_uri or ""), str(next_tr["uri"]), str(self.context_uri or "")
                     )
                     if intercepted:
+                        self._last_auto_intercept_mono = time.monotonic()
+                        self._last_manual_cmd_mono = self._last_auto_intercept_mono
+                        self._manual_cmd_kind = "auto_intercept"
                         return
+                if self.is_active and next_tr["uri"] != prev_uri and not manual_switch_recent and self._on_track_history and prev_track_obj:
+                    with contextlib.suppress(Exception):
+                        self._on_track_history(prev_track_obj)
                 self.current_track = next_tr
                 self.pos_ms = 0
                 self.pos_ts_mono = time.monotonic()
@@ -938,8 +1065,8 @@ class SoloistEngine:
                     await self.bridge.on_track_transition_or_seek(
                         buffering=(self.playback_status == "buffering")
                     )
-                asyncio.create_task(self.send_cmd("get_queue", limit=30))
-            await self._on_state_change()
+                asyncio.create_task(self.send_cmd("get_queue", limit=50))
+            await self._emit_state_change()
             return
 
         if etype == "position_sync":
@@ -949,13 +1076,15 @@ class SoloistEngine:
                 self.pos_ts_mono = time.monotonic()
                 if self.current_track:
                     self.current_track["position"] = self.pos_ms
-            await self._on_state_change()
+            if self.is_active and self.playback_status == "playing" and getattr(self.bridge, "is_buffering", False):
+                await self.bridge.on_playing()
+            await self._emit_state_change()
             return
 
         if etype == "options_changed":
             if isinstance(ev.get("options"), dict):
                 self._apply_options(ev["options"])
-            await self._on_state_change()
+            await self._emit_state_change()
             return
 
         if etype == "queue_changed":
@@ -975,7 +1104,7 @@ class SoloistEngine:
                     "track": tr,
                 })
             self.upcoming_queue = parsed_q
-            await self._on_state_change()
+            await self._emit_state_change()
             return
 
         if etype == "volume_changed":
@@ -989,7 +1118,28 @@ class SoloistEngine:
             if msg:
                 log.warning("[soloist ws error] %s", msg)
                 self.last_error = msg
-                await self._on_state_change()
+                low_msg = msg.lower()
+                now_m = time.monotonic()
+                if (
+                    self.is_active
+                    and self._on_auto_advance
+                    and self._manual_cmd_kind in ("play", "next")
+                    and self._manual_target_uri
+                    and (now_m - self._last_manual_cmd_mono) < 2.5
+                    and (now_m - self._last_auto_intercept_mono) >= 0.85
+                    and self._fast_fail_skip_streak < 3
+                    and any(k in low_msg for k in ("unplayable", "unavailable", "cannot play", "not available", "restriction"))
+                ):
+                    self._fast_fail_skip_streak += 1
+                    intercepted = await self._on_auto_advance(
+                        "track_ended", self._manual_target_uri, "", str(self.context_uri or "")
+                    )
+                    if intercepted:
+                        self._last_auto_intercept_mono = time.monotonic()
+                        self._last_manual_cmd_mono = self._last_auto_intercept_mono
+                        self._manual_cmd_kind = "auto_intercept"
+                        return
+                await self._emit_state_change()
 
     async def _pin_unity_volume(self) -> None:
         with contextlib.suppress(Exception):
@@ -1120,47 +1270,69 @@ class SoloistEngine:
         self.pos_ts_mono = time.monotonic()
         self.playback_status = "buffering"
         self.bridge.update_metadata(self.current_track)
-        asyncio.create_task(self._on_state_change())
+        asyncio.create_task(self._emit_state_change())
 
-    async def cmd_play(self, uri: str = "", skip_to_uri: str = "") -> None:
+    async def cmd_play(self, uri: str = "", skip_to_uri: str = "", *, await_ack: bool = False) -> None:
+        target = (skip_to_uri or uri).strip()
         self._last_manual_cmd_mono = time.monotonic()
+        if target:
+            self._last_auto_intercept_mono = -100.0
+        self._manual_cmd_kind = "play" if target else "resume"
+        self._manual_target_uri = (
+            target if target.startswith(("spotify:track:", "spotify:episode:", "spotify:chapter:")) else ""
+        )
         if not self.is_active:
             await self.send_cmd("activate", await_ack=True)
-        target = skip_to_uri or uri
         self._optimistic_preseed_track(target)
-        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        flush_task = asyncio.create_task(
+            self.bridge.on_track_transition_or_seek(buffering=bool(target))
+        )
         try:
             if target:
-                await self.send_cmd("play", uri=target)
+                await self.send_cmd("play", uri=target, await_ack=await_ack)
             else:
-                await self.send_cmd("play")
+                await self.send_cmd("play", await_ack=await_ack)
         finally:
             with contextlib.suppress(Exception):
                 await flush_task
-        asyncio.create_task(self.send_cmd("get_queue", limit=30))
+        asyncio.create_task(self.send_cmd("get_queue", limit=50))
+        if target and not self._manual_target_uri:
+            self._schedule_delayed_queue_refresh(0.48)
 
     async def cmd_playpause(self) -> None:
         self._last_manual_cmd_mono = time.monotonic()
         if self.playback_status == "playing" and self.is_active:
+            self._manual_cmd_kind = "pause"
+            self._manual_target_uri = ""
             await self.send_cmd("pause")
             await self.bridge.on_paused_or_stopped()
         else:
+            self._manual_cmd_kind = "resume"
+            self._manual_target_uri = ""
             if not self.is_active:
                 await self.send_cmd("activate", await_ack=True)
             await self.send_cmd("play")
 
     async def cmd_pause(self) -> None:
         self._last_manual_cmd_mono = time.monotonic()
+        self._manual_cmd_kind = "pause"
+        self._manual_target_uri = ""
         await self.send_cmd("pause")
         await self.bridge.on_paused_or_stopped()
 
     async def cmd_next(self, target_uri: str = "") -> None:
         self._last_manual_cmd_mono = time.monotonic()
-        if target_uri:
-            self._optimistic_preseed_track(target_uri)
-        elif self.upcoming_queue:
+        self._last_auto_intercept_mono = -100.0
+        self._manual_cmd_kind = "next"
+        nxt_u = target_uri.strip()
+        if nxt_u:
+            self._optimistic_preseed_track(nxt_u)
+        elif self.upcoming_queue and not self.repeat_track:
             nxt_u = str(self.upcoming_queue[0].get("uri") or "")
             self._optimistic_preseed_track(nxt_u)
+        self._manual_target_uri = (
+            nxt_u if nxt_u.startswith(("spotify:track:", "spotify:episode:", "spotify:chapter:")) else ""
+        )
         flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
         try:
             if target_uri:
@@ -1170,21 +1342,31 @@ class SoloistEngine:
         finally:
             with contextlib.suppress(Exception):
                 await flush_task
-        asyncio.create_task(self.send_cmd("get_queue", limit=30))
+        asyncio.create_task(self.send_cmd("get_queue", limit=50))
 
     async def cmd_prev(self) -> None:
         self._last_manual_cmd_mono = time.monotonic()
-        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        self._manual_cmd_kind = "prev"
+        self._manual_target_uri = ""
+        flush_task = asyncio.create_task(
+            self.bridge.on_track_transition_or_seek(buffering=(self.playback_status == "buffering"))
+        )
         try:
             await self.send_cmd("skip_prev")
         finally:
             with contextlib.suppress(Exception):
                 await flush_task
+        asyncio.create_task(self.send_cmd("get_queue", limit=50))
 
     async def cmd_seek(self, position_ms: int) -> None:
         self.pos_ms = max(0, int(position_ms))
         self.pos_ts_mono = time.monotonic()
-        flush_task = asyncio.create_task(self.bridge.on_track_transition_or_seek(buffering=True))
+        if self.current_track:
+            self.current_track["position"] = self.pos_ms
+            self.bridge.update_metadata(self.current_track)
+        flush_task = asyncio.create_task(
+            self.bridge.on_track_transition_or_seek(buffering=(self.playback_status == "buffering"))
+        )
         try:
             await self.send_cmd("seek", position_ms=self.pos_ms)
         finally:
@@ -1192,25 +1374,53 @@ class SoloistEngine:
                 await flush_task
 
     async def cmd_shuffle(self, enabled: bool) -> None:
-        await self.send_cmd("set_shuffle", enabled=bool(enabled))
-        self.shuffle_context = bool(enabled)
+        if not self.is_active:
+            await self.send_cmd("activate", await_ack=True)
+        with self.suppress_broadcast():
+            await self.send_cmd("set_shuffle", enabled=bool(enabled), await_ack=True)
+            self.shuffle_context = bool(enabled)
+        asyncio.create_task(self.send_cmd("get_queue", limit=50))
+
+    async def cmd_repeat_mode(self, mode: str) -> None:
+        m = mode.strip().lower()
+        if m not in ("off", "context", "track"):
+            raise ValueError(f"不支持的循环模式: {mode}")
+        if not self.is_active:
+            await self.send_cmd("activate", await_ack=True)
+        with self.suppress_broadcast():
+            if m == "track":
+                await self.send_cmd("set_repeat_context", enabled=False, await_ack=True)
+                await self.send_cmd("set_repeat_track", enabled=True, await_ack=True)
+                self.repeat_track = True
+                self.repeat_context = True
+            elif m == "context":
+                await self.send_cmd("set_repeat_track", enabled=False, await_ack=True)
+                await self.send_cmd("set_repeat_context", enabled=True, await_ack=True)
+                self.repeat_track = False
+                self.repeat_context = True
+            else:
+                await self.send_cmd("set_repeat_track", enabled=False, await_ack=True)
+                await self.send_cmd("set_repeat_context", enabled=False, await_ack=True)
+                self.repeat_track = False
+                self.repeat_context = False
 
     async def cmd_repeat_context(self, enabled: bool) -> None:
-        await self.send_cmd("set_repeat_track", enabled=False, await_ack=True)
-        await self.send_cmd("set_repeat_context", enabled=bool(enabled), await_ack=True)
+        await self.cmd_repeat_mode("context" if enabled else "off")
 
     async def cmd_repeat_track(self, enabled: bool) -> None:
         if enabled:
-            await self.send_cmd("set_repeat_context", enabled=False, await_ack=True)
-            await self.send_cmd("set_repeat_track", enabled=True, await_ack=True)
+            await self.cmd_repeat_mode("track")
         else:
-            await self.send_cmd("set_repeat_track", enabled=False, await_ack=True)
+            with self.suppress_broadcast():
+                await self.send_cmd("set_repeat_track", enabled=False, await_ack=True)
+                self.repeat_track = False
+                self.repeat_context = False
 
     async def cmd_add_to_queue(self, uri: str) -> None:
         if not self.is_active:
             await self.send_cmd("activate", await_ack=True)
         await self.send_cmd("add_to_queue", uri=uri, await_ack=True)
-        await self.send_cmd("get_queue", limit=30)
+        await self.send_cmd("get_queue", limit=50)
 
     def info_dict(self) -> dict[str, Any]:
         return {

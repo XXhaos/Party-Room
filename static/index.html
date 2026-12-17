@@ -697,7 +697,7 @@
     /* Track Rows (Spotify Table Style) */
     .track-table-head {
       display: grid;
-      grid-template-columns: 34px minmax(0, 1.7fr) minmax(0, 1fr) auto 52px;
+      grid-template-columns: 34px minmax(0, 1.7fr) minmax(0, 1fr) 76px 52px;
       gap: 12px;
       padding: 0 12px 8px;
       border-bottom: 1px solid var(--border);
@@ -707,7 +707,7 @@
     .track-list { display: flex; flex-direction: column; gap: 2px; }
     .sp-track-row {
       display: grid;
-      grid-template-columns: 34px minmax(0, 1.7fr) minmax(0, 1fr) auto 52px;
+      grid-template-columns: 34px minmax(0, 1.7fr) minmax(0, 1fr) 76px 52px;
       align-items: center;
       gap: 12px;
       padding: 7px 12px;
@@ -767,6 +767,8 @@
       padding: 5px 10px; border-radius: 999px;
       cursor: pointer; opacity: 0.82;
       transition: all 0.14s; white-space: nowrap;
+      justify-self: center;
+      text-align: center;
     }
     @media (hover: hover) and (pointer: fine) {
       .sp-queue-btn:hover {
@@ -931,8 +933,15 @@
       background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12);
       color: var(--subtext); font-size: 11px; font-weight: 600;
       padding: 3px 9px; border-radius: 999px; cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
     .q-clear-btn:hover { color: #f87171; border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.12); }
+    .q-clear-btn.confirming {
+      color: #ffffff !important;
+      background: rgba(239, 68, 68, 0.88) !important;
+      border-color: #ef4444 !important;
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.42);
+    }
 
     /* Minimalist Party Room QR Popup + Secondary Settings Subpage */
     .share-modal-box {
@@ -2336,7 +2345,7 @@
     @media (max-width: 384px) {
       .spotify-logo { width: 24px; height: 24px; }
       .topbar-right .top-pill { padding: 0 7px; font-size: 10.5px; }
-      #net-btn-lbl { max-width: 92px; }
+      #net-btn-lbl { max-width: 78px; }
     }
     @media (min-width: 415px) and (max-width: 860px) {
       #net-btn-lbl { max-width: 106px; }
@@ -3233,6 +3242,14 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    function jsAttr(v) {
+      return esc(
+        JSON.stringify(String(v ?? ''))
+          .replace(/\u2028/g, '\\u2028')
+          .replace(/\u2029/g, '\\u2029')
+      );
+    }
+
     function isOpaqueUid(val) {
       return /^(21|31)[a-z0-9]{18,}$/i.test(String(val || '').trim());
     }
@@ -3274,19 +3291,130 @@
       return data;
     }
 
-    /* ============ WEBSOCKET REALTIME SYNC ============ */
-    function connectWS() {
+    /* ============ WEBSOCKET REALTIME SYNC & MOBILE WAKE-UP SELF-HEALING ============ */
+    let _activeWs = null;
+    let _wsRetryTimer = 0;
+    let _wsRetryDelayMs = 1000;
+    let _pageHiddenAt = 0;
+    let _pageBlurredAt = 0;
+    let _lastWakeSyncAt = 0;
+    let _wakeSnapshotInFlight = false;
+    let _repeatGuardUntil = 0;
+    let _shuffleGuardUntil = 0;
+    let _seekCommitGuardUntil = 0;
+    let _seekCommitTrackUri = '';
+
+    function _scheduleWsReconnect() {
+      clearTimeout(_wsRetryTimer);
+      const delay = _wsRetryDelayMs;
+      _wsRetryDelayMs = Math.min(5000, Math.round(_wsRetryDelayMs * 1.4));
+      _wsRetryTimer = window.setTimeout(() => {
+        _wsRetryTimer = 0;
+        connectWS(false);
+      }, delay);
+    }
+
+    function connectWS(forceReplace = false) {
+      clearTimeout(_wsRetryTimer);
+      _wsRetryTimer = 0;
+      if (_activeWs) {
+        if (!forceReplace && (_activeWs.readyState === WebSocket.OPEN || _activeWs.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        const stale = _activeWs;
+        _activeWs = null;
+        stale.onopen = null;
+        stale.onmessage = null;
+        stale.onerror = null;
+        stale.onclose = null;
+        try { stale.close(); } catch (_) {}
+      }
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      let ws;
+      try {
+        ws = new WebSocket(`${proto}//${location.host}/ws`);
+      } catch (_) {
+        _scheduleWsReconnect();
+        return;
+      }
+      _activeWs = ws;
+      ws.onopen = () => {
+        if (_activeWs !== ws) return;
+        _wsRetryDelayMs = 1000;
+      };
       ws.onmessage = (e) => {
+        if (_activeWs !== ws) return;
         try {
           const msg = JSON.parse(e.data);
           if (msg.type === 'snapshot') applySnapshot(msg);
           else if (msg.type === 'librespot_event') handleRealtimeEvent(msg.event);
         } catch {}
       };
-      ws.onclose = () => setTimeout(connectWS, 1500);
+      ws.onerror = () => {
+        if (_activeWs !== ws) return;
+        try { ws.close(); } catch (_) {}
+      };
+      ws.onclose = () => {
+        if (_activeWs !== ws) return;
+        _activeWs = null;
+        if (!document.hidden) {
+          _scheduleWsReconnect();
+        }
+      };
     }
+
+    function wakeSyncNow(forceWsReconnect = false) {
+      const now = Date.now();
+      if ((now - _lastWakeSyncAt) < 550 && !forceWsReconnect) return;
+      _lastWakeSyncAt = now;
+      _wsRetryDelayMs = 1000;
+
+      const wsDead = !_activeWs || _activeWs.readyState === WebSocket.CLOSED || _activeWs.readyState === WebSocket.CLOSING;
+      if (forceWsReconnect || wsDead) {
+        connectWS(true);
+      }
+
+      if (!_wakeSnapshotInFlight) {
+        _wakeSnapshotInFlight = true;
+        api('/api/snapshot')
+          .then((snap) => { if (snap) applySnapshot(snap); })
+          .catch(() => {})
+          .finally(() => { _wakeSnapshotInFlight = false; });
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        _pageHiddenAt = Date.now();
+      } else {
+        const awayMs = _pageHiddenAt > 0 ? (Date.now() - _pageHiddenAt) : 0;
+        _pageHiddenAt = 0;
+        wakeSyncNow(awayMs > 10000);
+      }
+    });
+
+    window.addEventListener('pageshow', (ev) => {
+      if (ev.persisted) {
+        wakeSyncNow(true);
+      }
+    });
+
+    window.addEventListener('online', () => {
+      wakeSyncNow(true);
+    });
+
+    window.addEventListener('blur', () => {
+      _pageBlurredAt = Date.now();
+    });
+
+    window.addEventListener('focus', () => {
+      if (document.hidden) return;
+      const awayMs = _pageBlurredAt > 0 ? (Date.now() - _pageBlurredAt) : 0;
+      _pageBlurredAt = 0;
+      if (awayMs > 15000 || !_activeWs || _activeWs.readyState !== WebSocket.OPEN) {
+        wakeSyncNow(awayMs > 45000);
+      }
+    });
 
     const trackMetaCache = new Map();
     const queuedUriSet = new Set();
@@ -3333,7 +3461,28 @@
 
     function applySnapshot(snap) {
       if (!snap) return;
-      state.status = snap.status;
+      const prevSt = state.status;
+      const nextSt = snap.status;
+      if (prevSt && nextSt) {
+        const nowPerf = performance.now();
+        if (nowPerf < _repeatGuardUntil) {
+          if (Boolean(nextSt.repeat_track) === Boolean(prevSt.repeat_track) &&
+              Boolean(nextSt.repeat_context) === Boolean(prevSt.repeat_context)) {
+            _repeatGuardUntil = 0;
+          } else {
+            nextSt.repeat_track = prevSt.repeat_track;
+            nextSt.repeat_context = prevSt.repeat_context;
+          }
+        }
+        if (nowPerf < _shuffleGuardUntil) {
+          if (Boolean(nextSt.shuffle_context) === Boolean(prevSt.shuffle_context)) {
+            _shuffleGuardUntil = 0;
+          } else {
+            nextSt.shuffle_context = prevSt.shuffle_context;
+          }
+        }
+      }
+      state.status = nextSt;
       state.auth = snap.auth;
       state.soloist = snap.soloist || {};
       state.bridge = snap.bridge || {};
@@ -3389,6 +3538,7 @@
       const t = ev.type;
       const d = ev.data || {};
       if (t === 'seek' && typeof d.position === 'number') {
+        _seekCommitGuardUntil = 0;
         state.posBaseMs = d.position;
         state.posBaseTs = performance.now();
         if (d.duration) state.durationMs = d.duration;
@@ -3585,8 +3735,23 @@
       }
 
       state.isPlaying = !st.paused && !st.stopped;
-      state.posBaseMs = tr.position || 0;
-      state.posBaseTs = performance.now();
+      const incomingPos = tr.position || 0;
+      const nowPerf = performance.now();
+      const inSeekGuard = (
+        nowPerf < _seekCommitGuardUntil &&
+        Boolean(_seekCommitTrackUri) &&
+        tr.uri === _seekCommitTrackUri
+      );
+      if (inSeekGuard) {
+        if (Math.abs(incomingPos - currentInterpolatedMs()) <= 1500) {
+          _seekCommitGuardUntil = 0;
+          state.posBaseMs = incomingPos;
+          state.posBaseTs = nowPerf;
+        }
+      } else {
+        state.posBaseMs = incomingPos;
+        state.posBaseTs = nowPerf;
+      }
       state.durationMs = tr.duration || 0;
       setPlayIcon(state.isPlaying);
       if (!state.seeking) {
@@ -4099,7 +4264,7 @@
         { id: 'podcasts-chip', label: '播客' },
       ];
       document.getElementById('home-chips').innerHTML = chips.map(c => `
-        <button class="chip ${c.id === facet ? 'active' : ''}" onclick="selectHomeFacet('${esc(c.id)}')">
+        <button class="chip ${c.id === facet ? 'active' : ''}" onclick="selectHomeFacet(${jsAttr(c.id)})">
           ${esc(c.label)}
         </button>
       `).join('');
@@ -4212,19 +4377,19 @@
     function renderShortcutCard(it, idx = 0) {
       const isSingle = it.playable_direct && _isSingleQueueableUri(it.uri);
       const clickAction = isSingle
-        ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
+        ? `queueDirectCard(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, event)`
         : (it.playable_direct
-            ? `playUri('${esc(it.uri)}')`
-            : `openContext('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', '${esc(it.color || '')}')`);
+            ? `playUri(${jsAttr(it.uri)})`
+            : `openContext(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, ${jsAttr(it.color || '')})`);
       const fabAction = isSingle
-        ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
-        : `event.stopPropagation(); playUri('${esc(it.uri)}')`;
+        ? `queueDirectCard(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, event)`
+        : `event.stopPropagation(); playUri(${jsAttr(it.uri)})`;
       const inQ = isSingle && queuedUriSet.has(it.uri);
       const prioAttr = idx < 8 ? 'fetchpriority="high" decoding="async"' : 'decoding="async"';
       return `
         <div class="short-card ${inQ ? 'in-queue' : ''}"
              ${isSingle ? `data-single-uri="${esc(it.uri)}"` : ''}
-             onmouseenter="setStageTint('${esc(it.color || '')}')"
+             onmouseenter="setStageTint(${jsAttr(it.color || '')})"
              onclick="${clickAction}">
           <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" ${prioAttr} onerror="onCoverErr(this)" alt="" />
           <div class="short-title">${esc(it.name)}</div>
@@ -4255,12 +4420,12 @@
               <h2 class="shelf-title">${esc(mainTitle)}</h2>
             </div>
             <div class="shelf-actions">
-              <button class="shelf-scroll-btn" onclick="scrollShelf('${trackId}', -540)" title="向左滚动">‹</button>
-              <button class="shelf-scroll-btn" onclick="scrollShelf('${trackId}', 540)" title="向右滚动">›</button>
-              <button id="${moreBtnId}" class="shelf-more-btn" onclick="toggleShelfExpand('${trackId}', '${moreBtnId}')">显示全部</button>
+              <button class="shelf-scroll-btn" onclick="scrollShelf(${jsAttr(trackId)}, -540)" title="向左滚动">‹</button>
+              <button class="shelf-scroll-btn" onclick="scrollShelf(${jsAttr(trackId)}, 540)" title="向右滚动">›</button>
+              <button id="${esc(moreBtnId)}" class="shelf-more-btn" onclick="toggleShelfExpand(${jsAttr(trackId)}, ${jsAttr(moreBtnId)})">显示全部</button>
             </div>
           </div>
-          <div id="${trackId}" class="shelf-track">
+          <div id="${esc(trackId)}" class="shelf-track">
             ${(sec.items || []).map((it, cIdx) => renderSpotifyCard(it, isAboveFoldShelf && cIdx < 8, isTopShelf && cIdx < 7)).join('')}
           </div>
         </div>`;
@@ -4269,13 +4434,13 @@
     function renderSpotifyCard(it, eager = false, highPrio = false) {
       const isSingle = it.playable_direct && _isSingleQueueableUri(it.uri);
       const clickAction = isSingle
-        ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
+        ? `queueDirectCard(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, event)`
         : (it.playable_direct
-            ? `playUri('${esc(it.uri)}')`
-            : `openContext('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', '${esc(it.color || '')}')`);
+            ? `playUri(${jsAttr(it.uri)})`
+            : `openContext(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, ${jsAttr(it.color || '')})`);
       const fabAction = isSingle
-        ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
-        : `event.stopPropagation(); playUri('${esc(it.uri)}')`;
+        ? `queueDirectCard(${jsAttr(it.uri)}, ${jsAttr(it.name)}, ${jsAttr(it.subtitle || '')}, ${jsAttr(it.image_url || '')}, event)`
+        : `event.stopPropagation(); playUri(${jsAttr(it.uri)})`;
       const inQ = isSingle && queuedUriSet.has(it.uri);
       const loadAttr = eager
         ? (highPrio ? 'fetchpriority="high" decoding="async"' : 'decoding="async"')
@@ -4307,6 +4472,67 @@
     }
 
     /* ============ CONTEXT DETAIL (PLAYLIST / ALBUM / ARTIST) ============ */
+    const contextTracksMemCache = new Map();
+    const CONTEXT_CACHE_TTL_MS = 300000;
+
+    function _getCachedContextTracks(uri) {
+      const hit = contextTracksMemCache.get(uri);
+      if (!hit) return null;
+      if ((Date.now() - hit.ts) > CONTEXT_CACHE_TTL_MS) {
+        contextTracksMemCache.delete(uri);
+        return null;
+      }
+      return hit.res;
+    }
+
+    function _putCachedContextTracks(uri, res) {
+      if (!uri || !res || !Array.isArray(res.tracks) || !res.tracks.length) return;
+      if (contextTracksMemCache.has(uri)) contextTracksMemCache.delete(uri);
+      contextTracksMemCache.set(uri, { ts: Date.now(), res });
+      if (contextTracksMemCache.size > 16) {
+        const oldest = contextTracksMemCache.keys().next().value;
+        contextTracksMemCache.delete(oldest);
+      }
+    }
+
+    function _renderContextTracksDOM(res) {
+      const wrap = document.getElementById('ctx-tracks-wrap');
+      if (!wrap) return;
+      const list = (res && res.tracks) || [];
+      const curUri = state.status?.track?.uri;
+      let rows = '';
+      let idx = 1;
+      for (const entry of list) {
+        const t = entry.track;
+        if (!t) continue;
+        const trackUri = entry.uri || t.uri;
+        rows += renderSpotifyTrackRow(t, idx++, trackUri === curUri, `addToQueue(${jsAttr(trackUri)}, ${jsAttr(t.name)}, event)`);
+      }
+      if (rows) {
+        wrap.innerHTML = `
+          <div class="track-table-head">
+            <div style="text-align:center;">#</div>
+            <div>标题</div>
+            <div>专辑</div>
+            <div></div>
+            <div style="text-align:right;">时长</div>
+          </div>
+          <div class="track-list">${rows}</div>`;
+      } else {
+        wrap.innerHTML = (res && res.ready)
+          ? '<div class="empty-state">此列表暂无曲目，可直接点击上方绿色按钮尝试播放</div>'
+          : '<div class="empty-state">正在同步曲目元数据...</div>';
+      }
+    }
+
+    function _applyStageScrollTop(scrollTop) {
+      if (typeof scrollTop !== 'number') return;
+      const scEl = document.getElementById('stage-scroll');
+      if (!scEl) return;
+      scEl.scrollTop = scrollTop;
+      scEl.classList.toggle('is-scrolled', scrollTop > 12);
+    }
+
     async function openContext(uri, name, subtitle, img, color = '', opts) {
       const options = opts || {};
       const alreadyRenderedSameCtx = (
@@ -4340,6 +4566,9 @@
 
       if (alreadyRenderedSameCtx) {
         syncQueuedTrackRowsDOM();
+        if (typeof options.restoreScrollTop === 'number') {
+          _applyStageScrollTop(options.restoreScrollTop);
+        }
         return;
       }
 
@@ -4354,14 +4583,40 @@
           </div>
         </div>
         <div class="ctx-action-bar">
-          <button class="big-green-play" onclick="playUri('${esc(uri)}')" title="立即播放全部">
+          <button class="big-green-play" onclick="playUri(${jsAttr(uri)})" title="立即播放全部">
             <svg width="22" height="22" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
           </button>
-          <button class="top-pill" onclick="shufflePlayContext('${esc(uri)}')">🔀 随机播放</button>
+          <button class="top-pill" onclick="shufflePlayContext(${jsAttr(uri)})">🔀 随机播放</button>
         </div>`;
+
+      const cachedTracks = _getCachedContextTracks(uri);
+      if (cachedTracks) {
+        _renderContextTracksDOM(cachedTracks);
+        syncQueuedTrackRowsDOM();
+        if (typeof options.restoreScrollTop === 'number') {
+          _applyStageScrollTop(options.restoreScrollTop);
+          requestAnimationFrame(() => {
+            if (state.activeContext === uri && state.stageView === 'context') {
+              _applyStageScrollTop(options.restoreScrollTop);
+            }
+          });
+        }
+        if (!cachedTracks.ready || cachedTracks.cached < cachedTracks.length) {
+          fetchAndRenderContextTracks(uri, 1);
+        }
+        return;
+      }
 
       document.getElementById('ctx-tracks-wrap').innerHTML = '<div class="empty-state">正在读取曲目列表...</div>';
       await fetchAndRenderContextTracks(uri, 0);
+      if (typeof options.restoreScrollTop === 'number' && state.activeContext === uri && state.stageView === 'context') {
+        _applyStageScrollTop(options.restoreScrollTop);
+        requestAnimationFrame(() => {
+          if (state.activeContext === uri && state.stageView === 'context') {
+            _applyStageScrollTop(options.restoreScrollTop);
+          }
+        });
+      }
     }
 
     async function fetchAndRenderContextTracks(uri, attempt) {
@@ -4370,36 +4625,19 @@
       try {
         const res = await api(`/api/context_tracks?uri=${encodeURIComponent(uri)}`);
         if (!res || state.activeContext !== uri) return;
-        const list = res.tracks || [];
-        const curUri = state.status?.track?.uri;
-        let rows = '';
-        let idx = 1;
-        for (const entry of list) {
-          const t = entry.track;
-          if (!t) continue;
-          const trackUri = entry.uri || t.uri;
-          rows += renderSpotifyTrackRow(t, idx++, trackUri === curUri, `addToQueue('${esc(trackUri)}', '${esc(t.name)}', event)`);
-        }
-        if (rows) {
-          wrap.innerHTML = `
-            <div class="track-table-head">
-              <div style="text-align:center;">#</div>
-              <div>标题</div>
-              <div>专辑</div>
-              <div></div>
-              <div style="text-align:right;">时长</div>
-            </div>
-            <div class="track-list">${rows}</div>`;
-        } else {
-          wrap.innerHTML = res.ready
-            ? '<div class="empty-state">此列表暂无曲目，可直接点击上方绿色按钮尝试播放</div>'
-            : '<div class="empty-state">正在同步曲目元数据...</div>';
+        _putCachedContextTracks(uri, res);
+        const prevScroll = attempt > 0 ? (document.getElementById('stage-scroll')?.scrollTop || 0) : null;
+        _renderContextTracksDOM(res);
+        if (prevScroll !== null && prevScroll > 0) {
+          _applyStageScrollTop(prevScroll);
         }
         if ((!res.ready || res.cached < res.length) && attempt < 7) {
           setTimeout(() => fetchAndRenderContextTracks(uri, attempt + 1), 900);
         }
       } catch (e) {
-        wrap.innerHTML = `<div class="empty-state">加载曲目失败（${esc(e.message)}），你仍可直接点击上方绿色播放按钮播放</div>`;
+        if (wrap) {
+          wrap.innerHTML = `<div class="empty-state">加载曲目失败（${esc(e.message)}），你仍可直接点击上方绿色播放按钮播放</div>`;
+        }
       }
     }
 
@@ -4429,7 +4667,7 @@
             </div>
           </div>
           <div class="sp-track-album">${esc(t.album_name || '')}</div>
-          <button class="sp-queue-btn ${inQueue ? 'is-added' : ''}" onclick="addToQueue('${esc(t.uri)}', '${esc(t.name)}', event)" title="${qBtnTitle}">${qBtnLabel}</button>
+          <button class="sp-queue-btn ${inQueue ? 'is-added' : ''}" onclick="addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)" title="${qBtnTitle}">${qBtnLabel}</button>
           <div class="sp-track-dur">${fmtMs(t.duration)}</div>
         </div>`;
     }
@@ -4463,6 +4701,16 @@
       }
     }
 
+    const SEARCH_EMPTY_HTML = '<div class="empty-state">在顶部搜索框输入歌名、艺人或专辑，点击即播，或点「+ 队列」插队下一首</div>';
+
+    function _resetSearchEmptyResultsDOM() {
+      const box = document.getElementById('search-results-box');
+      if (box) {
+        box.style.opacity = '1';
+        box.innerHTML = SEARCH_EMPTY_HTML;
+      }
+    }
+
     function onSearchFocus() {
       if (document.getElementById('global-search-input').value.trim() && state.stageView !== 'search') {
         if (document.body.dataset.mobPane !== 'queue') PartyHistory.saveScroll();
@@ -4478,7 +4726,11 @@
       clearTimeout(window._srchTimer);
       if (!val.trim()) {
         if (activeSearchAbort) { activeSearchAbort.abort(); activeSearchAbort = null; }
-        goHome();
+        activeSearchSeq++;
+        _resetSearchEmptyResultsDOM();
+        if (state.stageView === 'search') {
+          PartyHistory.replace();
+        }
         return;
       }
       if (state.stageView !== 'search' || (window.innerWidth <= 860 && document.body.dataset.mobPane === 'queue')) {
@@ -4496,8 +4748,24 @@
     function clearSearchAndGoHome() {
       clearTimeout(window._srchTimer);
       if (activeSearchAbort) { activeSearchAbort.abort(); activeSearchAbort = null; }
-      document.getElementById('global-search-input').value = '';
+      activeSearchSeq++;
+      const inp = document.getElementById('global-search-input');
+      if (inp) inp.value = '';
       document.getElementById('global-search-clear').classList.remove('visible');
+      _resetSearchEmptyResultsDOM();
+
+      if (window.innerWidth <= 860 && document.body.dataset.mobPane === 'search') {
+        if (state.stageView !== 'search') showStageView('search');
+        PartyHistory.replace();
+        if (inp) inp.focus({ preventScroll: true });
+        return;
+      }
+      if (state.stageView === 'search') {
+        if (PartyHistory.depth() > 0) {
+          PartyHistory.popOrRun(_applyRootHomeDOM, 1);
+          return;
+        }
+      }
       goHome();
     }
 
@@ -4518,7 +4786,7 @@
         const tracks = data.tracks?.items || [];
         if (tracks.length) {
           html += `<div class="shelf"><div class="shelf-header"><h2 class="shelf-title">歌曲</h2></div>
-            <div class="track-list">${tracks.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue('${esc(t.uri)}', '${esc(t.name)}', event)`)).join('')}</div></div>`;
+            <div class="track-list">${tracks.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)).join('')}</div></div>`;
         }
         const artists = (data.artists?.items || []).map(a => ({ uri: a.uri, name: a.name, subtitle: '艺人', image_url: a.image_url, is_round: true }));
         if (artists.length) html += renderHomeShelf({ title: '艺人', items: artists }, 'srch-ar');
@@ -4530,7 +4798,7 @@
       } else if (tab === 'tracks') {
         const items = data?.items || [];
         box.innerHTML = items.length
-          ? `<div class="track-list">${items.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue('${esc(t.uri)}', '${esc(t.name)}', event)`)).join('')}</div>`
+          ? `<div class="track-list">${items.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)).join('')}</div>`
           : '<div class="empty-state">未找到匹配歌曲</div>';
       } else {
         const items = (data?.items || []).map(it => ({
@@ -4660,7 +4928,7 @@
     }
 
     async function moveQueueItem(fromIndex, toIndex) {
-      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return false;
       try {
         const res = await api('/api/queue/reorder', {
           method: 'POST',
@@ -4668,7 +4936,11 @@
           body: JSON.stringify({ from_index: fromIndex, to_index: toIndex }),
         });
         if (res && res.queue) renderQueueData(res.queue);
-      } catch (e) { toast('调整顺序失败: ' + e.message); }
+        return true;
+      } catch (e) {
+        toast('调整顺序失败: ' + e.message);
+        return false;
+      }
     }
 
     async function removeQueueItem(qid, uri, name) {
@@ -4683,7 +4955,30 @@
       } catch (e) { toast('移除失败: ' + e.message); }
     }
 
+    let _clearQueueConfirmTimer = 0;
+
+    function resetClearQueueConfirm() {
+      clearTimeout(_clearQueueConfirmTimer);
+      _clearQueueConfirmTimer = 0;
+      const btn = document.getElementById('queue-clear-btn');
+      if (btn) {
+        btn.dataset.confirming = '0';
+        btn.classList.remove('confirming');
+        btn.textContent = '清空';
+      }
+    }
+
     async function clearQueue() {
+      const btn = document.getElementById('queue-clear-btn');
+      if (btn && btn.dataset.confirming !== '1') {
+        btn.dataset.confirming = '1';
+        btn.classList.add('confirming');
+        btn.textContent = '确认清空?';
+        clearTimeout(_clearQueueConfirmTimer);
+        _clearQueueConfirmTimer = window.setTimeout(resetClearQueueConfirm, 3000);
+        return;
+      }
+      resetClearQueueConfirm();
       try {
         const res = await api('/api/queue/clear', {
           method: 'POST',
@@ -4761,7 +5056,7 @@
       } catch (e) { toast(e.message); }
     }
 
-    async function playUri(uri, skipToUri = '') {
+    async function playUri(uri, skipToUri = '', extraOpts = null) {
       const targetTrack = skipToUri || uri;
       if (targetTrack && trackMetaCache.has(targetTrack)) {
         _optimisticPreviewTrack(trackMetaCache.get(targetTrack));
@@ -4769,18 +5064,23 @@
       try {
         const payload = { uri };
         if (skipToUri) payload.skip_to_uri = skipToUri;
+        if (extraOpts && extraOpts.shuffle) payload.shuffle = true;
         await api('/api/ls/player/play', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        toast('▶ 正在 JBL 音响播放');
+        toast((extraOpts && extraOpts.shuffle) ? '🔀 正在 JBL 音响随机播放' : '▶ 正在 JBL 音响播放');
       } catch (e) { toast('播放失败: ' + e.message); }
     }
 
     async function shufflePlayContext(uri) {
-      await playerCmd('shuffle_context', { shuffle_context: true });
-      await playUri(uri);
+      const st = state.status || (state.status = {});
+      st.shuffle_context = true;
+      _shuffleGuardUntil = performance.now() + 900;
+      syncRepeatAndShuffleUI(st);
+      if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
+      await playUri(uri, '', { shuffle: true });
     }
 
     async function addToQueue(uri, name, ev) {
@@ -4919,6 +5219,8 @@
       state.posBaseMs = ms;
       state.posBaseTs = performance.now();
       state.seeking = false;
+      _seekCommitTrackUri = state.status?.track?.uri || '';
+      _seekCommitGuardUntil = performance.now() + 850;
       await playerCmd('seek', { position: ms });
     }
 
@@ -4943,33 +5245,76 @@
       } catch (e) { toast(e.message); }
     }
 
+    let _shuffleBusy = false;
+    let _repeatBusy = false;
+
     async function toggleShuffle() {
-      const next = !(state.status && state.status.shuffle_context);
-      await playerCmd('shuffle_context', { shuffle_context: next });
-      toast(next ? '🔀 随机播放已开启' : '随机播放已关闭');
+      if (_shuffleBusy) return;
+      _shuffleBusy = true;
+      const st = state.status || (state.status = {});
+      const prev = Boolean(st.shuffle_context);
+      const next = !prev;
+      st.shuffle_context = next;
+      _shuffleGuardUntil = performance.now() + 900;
+      syncRepeatAndShuffleUI(st);
+      if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
+      try {
+        await api('/api/ls/player/shuffle_context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ shuffle_context: next }),
+        });
+        toast(next ? '🔀 随机播放已开启' : '随机播放已关闭');
+      } catch (e) {
+        st.shuffle_context = prev;
+        _shuffleGuardUntil = 0;
+        syncRepeatAndShuffleUI(st);
+        if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
+        toast(e.message);
+      } finally {
+        _shuffleBusy = false;
+      }
     }
 
     async function cycleRepeat() {
+      if (_repeatBusy) return;
+      _repeatBusy = true;
       const st = state.status || (state.status = {});
-      if (!st.repeat_context && !st.repeat_track) {
+      const prevCtx = Boolean(st.repeat_context);
+      const prevTrk = Boolean(st.repeat_track);
+      let nextMode = 'off';
+      if (!prevCtx && !prevTrk) {
+        nextMode = 'context';
         st.repeat_context = true;
         st.repeat_track = false;
-        syncRepeatAndShuffleUI(st);
-        toast('🔁 列表循环');
-        await playerCmd('repeat_context', { repeat_context: true });
-      } else if (st.repeat_context && !st.repeat_track) {
+      } else if (!prevTrk) {
+        nextMode = 'track';
         st.repeat_context = true;
         st.repeat_track = true;
-        syncRepeatAndShuffleUI(st);
-        toast('🔂 单曲循环');
-        await playerCmd('repeat_track', { repeat_track: true });
       } else {
+        nextMode = 'off';
         st.repeat_track = false;
         st.repeat_context = false;
+      }
+      _repeatGuardUntil = performance.now() + 900;
+      syncRepeatAndShuffleUI(st);
+      if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
+      toast(nextMode === 'context' ? '🔁 列表循环' : (nextMode === 'track' ? '🔂 单曲循环' : '循环已关闭'));
+      try {
+        await api('/api/ls/player/repeat_mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: nextMode }),
+        });
+      } catch (e) {
+        st.repeat_context = prevCtx;
+        st.repeat_track = prevTrk;
+        _repeatGuardUntil = 0;
         syncRepeatAndShuffleUI(st);
-        toast('循环已关闭');
-        await playerCmd('repeat_track', { repeat_track: false });
-        await playerCmd('repeat_context', { repeat_context: false });
+        if (window.MobileNowPlaying) window.MobileNowPlaying.sync();
+        toast(e.message);
+      } finally {
+        _repeatBusy = false;
       }
     }
 
@@ -5022,11 +5367,10 @@
       const options = opts || {};
       const modalOpen = document.getElementById('qr-modal')?.classList.contains('open');
       const inSettings = modalOpen && document.getElementById('share-settings-page')?.style.display !== 'none';
-      if (!options.fromHistory && !options.internal && inSettings) {
-        PartyHistory.popOrRun(_setShareQrPageDOM, 1);
-        return;
-      }
       _setShareQrPageDOM();
+      if (!options.fromHistory && !options.internal && inSettings) {
+        PartyHistory.popOrRun(null, 1);
+      }
     }
 
     function openShareSettingsPage(opts) {
@@ -5038,6 +5382,9 @@
 
     async function openQrModal(opts) {
       const wasOpen = document.getElementById('qr-modal').classList.contains('open');
+      if (!wasOpen && !(opts && opts.fromHistory)) {
+        PartyHistory.saveScroll();
+      }
       _setShareQrPageDOM();
       document.getElementById('qr-img-single').src = '/api/qrcode.svg?t=' + Date.now();
       document.getElementById('qr-modal').classList.add('open');
@@ -5053,16 +5400,13 @@
     function closeQrModal(opts) {
       const modal = document.getElementById('qr-modal');
       if (!modal || !modal.classList.contains('open')) return;
+      const inSettings = document.getElementById('share-settings-page')?.style.display !== 'none';
+      modal.classList.remove('open');
+      _setShareQrPageDOM();
       if (opts && opts.fromHistory) {
-        modal.classList.remove('open');
-        _setShareQrPageDOM();
         return;
       }
-      const inSettings = document.getElementById('share-settings-page')?.style.display !== 'none';
-      PartyHistory.popOrRun(() => {
-        modal.classList.remove('open');
-        _setShareQrPageDOM();
-      }, inSettings ? 2 : 1);
+      PartyHistory.popOrRun(null, inSettings ? 2 : 1);
     }
 
     async function saveWifiShareConfig() {
@@ -5222,6 +5566,9 @@
     async function openNetModal(opts) {
       const modal = document.getElementById('net-modal');
       const wasOpen = modal.classList.contains('open');
+      if (!wasOpen && !(opts && opts.fromHistory)) {
+        PartyHistory.saveScroll();
+      }
       document.getElementById('net-test-box').style.display = 'none';
       modal.classList.add('open');
       if (!wasOpen && !(opts && opts.fromHistory)) {
@@ -5238,11 +5585,11 @@
     function closeNetModal(opts) {
       const modal = document.getElementById('net-modal');
       if (!modal || !modal.classList.contains('open')) return;
+      modal.classList.remove('open');
       if (opts && opts.fromHistory) {
-        modal.classList.remove('open');
         return;
       }
-      PartyHistory.popOrRun(() => modal.classList.remove('open'), 1);
+      PartyHistory.popOrRun(null, 1);
     }
 
     async function runNetworkTest() {
@@ -5387,8 +5734,12 @@
           renderQueueRowsDOM(preview);
         }
 
-        await moveQueueItem(fromIdx, 0);
-        toast(trackName ? `⤒ 已置顶为下一首: ${trackName}` : '⤒ 已置顶为下一首');
+        const ok = await moveQueueItem(fromIdx, 0);
+        if (ok) {
+          toast(trackName ? `⤒ 已置顶为下一首: ${trackName}` : '⤒ 已置顶为下一首');
+        } else {
+          loadQueue();
+        }
       }
 
       async function safeRemoveAction(qid, uri, trackName, ev) {
@@ -5415,6 +5766,9 @@
         }
         if (clearBtn) {
           clearBtn.style.display = nextList.length ? 'inline-block' : 'none';
+          if (!nextList.length && typeof resetClearQueueConfirm === 'function') {
+            resetClearQueueConfirm();
+          }
         }
 
         const slice45 = nextList.slice(0, 45);
@@ -5715,7 +6069,8 @@
             renderQueueRowsDOM(optimistic);
           }
 
-          await moveQueueItem(fromIdx, toIdx);
+          const ok = await moveQueueItem(fromIdx, toIdx);
+          if (!ok) loadQueue();
           return;
         }
 
@@ -5967,6 +6322,10 @@
         const backdrop = document.getElementById('mob-np-backdrop');
         if (!sheet || !backdrop || _sheetOpen) return;
 
+        if (!(opts && opts.fromHistory)) {
+          PartyHistory.saveScroll();
+        }
+
         _sheetOpen = true;
         if (!(opts && opts.fromHistory)) haptic(8);
         syncAllUI();
@@ -5991,11 +6350,6 @@
         if (!sheet || !backdrop) return;
         if (!_sheetOpen) return;
 
-        if (!options.fromHistory && !options.silentHistory && PartyHistory.depth() > 0) {
-          PartyHistory.popOrRun(() => closeFullPlayer({ fromHistory: true }), 1);
-          return;
-        }
-
         _sheetOpen = false;
         sheet.style.transition = '';
         sheet.style.transform = '';
@@ -6004,6 +6358,10 @@
 
         sheet.classList.remove('open');
         backdrop.classList.remove('open');
+
+        if (!options.fromHistory && !options.silentHistory && PartyHistory.depth() > 0) {
+          PartyHistory.popOrRun(null, 1);
+        }
       }
 
       function bindMiniPlayerInteractions() {
@@ -6365,6 +6723,9 @@
         if (mobLyricsBtn) mobLyricsBtn.addEventListener('click', () => { haptic(8); toggleMobileLyricsView(); });
 
         if (seekInput && seekHit) {
+          let _mobSeekDirty = false;
+          let _mobSeekTouchTimer = 0;
+
           const updateSeekVisual = (val) => {
             const pct = Math.max(0, Math.min(100, Number(val) / 10));
             document.documentElement.style.setProperty('--mob-seek-pct', `${pct.toFixed(1)}%`);
@@ -6373,32 +6734,53 @@
             if (curLbl) curLbl.textContent = fmtMs(ms);
           };
 
-          seekInput.addEventListener('touchstart', () => {
-            _mobSeeking = true;
-            seekHit.classList.add('scrubbing');
-          }, { passive: true });
-
-          seekInput.addEventListener('input', () => {
-            _mobSeeking = true;
-            seekHit.classList.add('scrubbing');
-            updateSeekVisual(seekInput.value);
-            onSeekDrag(seekInput.value);
-          });
-
-          const finishSeek = () => {
-            if (!_mobSeeking) return;
+          const commitOrResetMobSeek = () => {
+            clearTimeout(_mobSeekTouchTimer);
+            _mobSeekTouchTimer = 0;
+            if (!_mobSeekDirty) {
+              if (_mobSeeking) {
+                _mobSeeking = false;
+                state.seeking = false;
+                seekHit.classList.remove('scrubbing');
+                document.getElementById('seek-wrap')?.classList.remove('is-dragging');
+                syncProgressUI();
+              }
+              return;
+            }
+            _mobSeekDirty = false;
             _mobSeeking = false;
             seekHit.classList.remove('scrubbing');
             updateSeekVisual(seekInput.value);
             onSeekCommit(seekInput.value);
           };
 
-          seekInput.addEventListener('change', finishSeek);
-          seekInput.addEventListener('touchend', finishSeek, { passive: true });
+          seekInput.addEventListener('touchstart', () => {
+            clearTimeout(_mobSeekTouchTimer);
+            _mobSeeking = true;
+            _mobSeekDirty = false;
+            seekHit.classList.add('scrubbing');
+          }, { passive: true });
+
+          seekInput.addEventListener('input', () => {
+            _mobSeeking = true;
+            _mobSeekDirty = true;
+            seekHit.classList.add('scrubbing');
+            updateSeekVisual(seekInput.value);
+            onSeekDrag(seekInput.value);
+          });
+
+          seekInput.addEventListener('change', commitOrResetMobSeek);
+          seekInput.addEventListener('touchend', () => {
+            clearTimeout(_mobSeekTouchTimer);
+            _mobSeekTouchTimer = window.setTimeout(commitOrResetMobSeek, 32);
+          }, { passive: true });
           seekInput.addEventListener('touchcancel', () => {
+            clearTimeout(_mobSeekTouchTimer);
+            _mobSeekDirty = false;
             _mobSeeking = false;
             state.seeking = false;
             seekHit.classList.remove('scrubbing');
+            document.getElementById('seek-wrap')?.classList.remove('is-dragging');
           }, { passive: true });
         }
 
@@ -6494,6 +6876,11 @@
         if (gotoQueue) {
           gotoQueue.addEventListener('click', () => {
             haptic(8);
+            if (document.body.dataset.mobPane === 'queue') {
+              closeFullPlayer();
+              loadQueue();
+              return;
+            }
             closeFullPlayer({ silentHistory: true });
             switchMobilePane('queue', true, { fromHistory: true });
             PartyHistory.replace();
@@ -7035,6 +7422,12 @@
       let _depth = 0;
       let _ready = false;
       let _applying = false;
+      let _applyToken = 0;
+      let _popInFlight = false;
+      let _popUnlockTimer = 0;
+      let _queuedSteps = 0;
+      let _queuedToRoot = false;
+      let _queuedFallbacks = [];
 
       function captureSnap() {
         const qrOpen = Boolean(document.getElementById('qr-modal')?.classList.contains('open'));
@@ -7075,6 +7468,7 @@
 
       function saveScroll() {
         if (!_ready || _applying) return;
+        if (window.innerWidth <= 860 && document.body.dataset.mobPane === 'queue') return;
         try {
           const cur = window.history.state;
           if (cur && cur.__partyNav && cur.snap) {
@@ -7084,8 +7478,23 @@
         } catch (_) {}
       }
 
+      function _restoreScrollSyncAndAsync(targetTop, token) {
+        const scEl = document.getElementById('stage-scroll');
+        if (!scEl || typeof targetTop !== 'number') return;
+        scEl.scrollTop = targetTop;
+        scEl.classList.toggle('is-scrolled', targetTop > 12);
+        requestAnimationFrame(() => {
+          if (_applyToken === token) {
+            scEl.scrollTop = targetTop;
+            scEl.classList.toggle('is-scrolled', targetTop > 12);
+          }
+        });
+      }
+
       function applySnap(snap) {
         const s = snap || { stageView: 'home', mobPane: 'home', scrollTop: 0 };
+        const token = ++_applyToken;
+        const targetScrollTop = typeof s.scrollTop === 'number' ? s.scrollTop : 0;
         _applying = true;
         try {
           // 1. Reconcile Modals
@@ -7136,8 +7545,17 @@
 
           // 4. Reconcile Stage View & Mobile Tab Pane
           const targetView = s.stageView || 'home';
+          let asyncRenderPromise = null;
+
           if (targetView === 'context' && s.ctx && s.ctx.uri) {
-            openContext(s.ctx.uri, s.ctx.name || '', s.ctx.subtitle || '', s.ctx.img || '', s.ctx.color || '', { fromHistory: true });
+            asyncRenderPromise = openContext(
+              s.ctx.uri,
+              s.ctx.name || '',
+              s.ctx.subtitle || '',
+              s.ctx.img || '',
+              s.ctx.color || '',
+              { fromHistory: true, restoreScrollTop: targetScrollTop }
+            );
           } else {
             state.activeContext = null;
             state.activeContextMeta = null;
@@ -7145,11 +7563,18 @@
               setNowPlayingMode(s.npMode);
             }
             showStageView(targetView, { preserveScroll: true });
-            if (targetView === 'search' && s.searchQ) {
-              const cKey = `${state.searchTab}|${s.searchQ.trim().toLowerCase()}`;
-              const hit = _getClientSearchCache(cKey);
-              if (hit) _renderSearchResultsDOM(state.searchTab, hit, state.status?.track?.uri);
-              else doSearch();
+            if (targetView === 'search') {
+              if (s.searchQ && s.searchQ.trim()) {
+                const cKey = `${state.searchTab}|${s.searchQ.trim().toLowerCase()}`;
+                const hit = _getClientSearchCache(cKey);
+                if (hit) {
+                  _renderSearchResultsDOM(state.searchTab, hit, state.status?.track?.uri);
+                } else {
+                  asyncRenderPromise = doSearch();
+                }
+              } else {
+                _resetSearchEmptyResultsDOM();
+              }
             }
           }
 
@@ -7157,26 +7582,76 @@
             switchMobilePane(s.mobPane || 'home', false, { fromHistory: true, preserveScroll: true });
           }
 
-          // 5. Restore saved scroll offset
-          const scEl = document.getElementById('stage-scroll');
-          if (scEl && typeof s.scrollTop === 'number') {
-            scEl.scrollTop = s.scrollTop;
-            scEl.classList.toggle('is-scrolled', s.scrollTop > 12);
+          // 5. Restore saved scroll offset (immediately + after any async DOM population)
+          _restoreScrollSyncAndAsync(targetScrollTop, token);
+          if (asyncRenderPromise && typeof asyncRenderPromise.then === 'function') {
+            asyncRenderPromise.then(() => {
+              if (_applyToken === token) {
+                _restoreScrollSyncAndAsync(targetScrollTop, token);
+              }
+            }).catch(() => {});
           }
         } finally {
           _applying = false;
         }
       }
 
+      function _clearInFlightLock() {
+        clearTimeout(_popUnlockTimer);
+        _popUnlockTimer = 0;
+        _popInFlight = false;
+      }
+
+      function _drainQueuedHistoryOps() {
+        if (_popInFlight) return;
+        const toRoot = _queuedToRoot;
+        const steps = _queuedSteps;
+        const fbs = _queuedFallbacks.slice();
+        _queuedToRoot = false;
+        _queuedSteps = 0;
+        _queuedFallbacks = [];
+
+        if (!toRoot && steps <= 0) return;
+
+        const wantSteps = toRoot ? _depth : Math.min(steps, _depth);
+        if (wantSteps > 0) {
+          _dispatchHistoryBack(wantSteps);
+        } else {
+          for (let i = 0; i < fbs.length; i++) {
+            try { fbs[i](); } catch (_) {}
+          }
+          writeHistory('replace');
+        }
+      }
+
+      function _dispatchHistoryBack(delta) {
+        if (delta <= 0) return;
+        _depth = Math.max(0, _depth - delta);
+        _popInFlight = true;
+        clearTimeout(_popUnlockTimer);
+        _popUnlockTimer = window.setTimeout(() => {
+          _popInFlight = false;
+          _drainQueuedHistoryOps();
+        }, 260);
+        window.history.go(-delta);
+      }
+
       window.addEventListener('popstate', (ev) => {
         if (!_ready) return;
+        _clearInFlightLock();
         const st = ev.state;
+        const hasPendingMore = _queuedToRoot || _queuedSteps > 0;
         if (st && st.__partyNav) {
           _depth = typeof st.depth === 'number' ? st.depth : 0;
-          applySnap(st.snap);
+          if (!hasPendingMore || _depth === 0) {
+            applySnap(st.snap);
+          }
         } else {
           _depth = 0;
           applySnap({ stageView: 'home', mobPane: 'home', scrollTop: 0 });
+        }
+        if (hasPendingMore) {
+          _drainQueuedHistoryOps();
         }
       });
 
@@ -7184,6 +7659,10 @@
         init() {
           _ready = true;
           _depth = 0;
+          _clearInFlightLock();
+          _queuedSteps = 0;
+          _queuedToRoot = false;
+          _queuedFallbacks = [];
           writeHistory('replace');
         },
         depth: () => _depth,
@@ -7191,6 +7670,9 @@
         saveScroll,
         push() {
           if (!_ready || _applying) return;
+          _queuedSteps = 0;
+          _queuedToRoot = false;
+          _queuedFallbacks = [];
           _depth += 1;
           writeHistory('push');
         },
@@ -7203,8 +7685,13 @@
             return;
           }
           const n = Math.max(1, Number(steps) || 1);
+          if (_popInFlight) {
+            _queuedSteps += n;
+            if (fallbackFn) _queuedFallbacks.push(fallbackFn);
+            return;
+          }
           if (_depth > 0) {
-            window.history.go(-Math.min(n, _depth));
+            _dispatchHistoryBack(Math.min(n, _depth));
           } else {
             if (fallbackFn) fallbackFn();
             writeHistory('replace');
@@ -7215,8 +7702,13 @@
             if (fallbackFn) fallbackFn();
             return;
           }
+          if (_popInFlight) {
+            _queuedToRoot = true;
+            if (fallbackFn) _queuedFallbacks.push(fallbackFn);
+            return;
+          }
           if (_depth > 0) {
-            window.history.go(-_depth);
+            _dispatchHistoryBack(_depth);
           } else {
             if (fallbackFn) fallbackFn();
             writeHistory('replace');

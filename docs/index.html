@@ -35,7 +35,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: calc(16px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px));
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 14px calc(12px + env(safe-area-inset-bottom, 0px));
     }
     body::before {
       content: "";
@@ -94,8 +94,8 @@
       max-width: 400px;
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 24px;
-      padding: 22px 20px 18px;
+      border-radius: 22px;
+      padding: 16px 18px 14px;
       box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
       display: none;
       animation: fadeUp 0.24s ease-out;
@@ -108,14 +108,14 @@
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 5px 11px;
+      padding: 4px 10px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
       background: rgba(30, 215, 96, 0.12);
       color: var(--green);
       border: 1px solid rgba(30, 215, 96, 0.28);
-      margin-bottom: 12px;
+      margin-bottom: 8px;
     }
     .badge-dot {
       width: 7px;
@@ -125,34 +125,34 @@
       animation: pulse 1.2s infinite;
     }
     .title {
-      font-size: 23px;
+      font-size: 22px;
       font-weight: 800;
       letter-spacing: -0.3px;
-      margin-bottom: 4px;
+      margin-bottom: 3px;
     }
     .subtitle {
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--sub);
-      line-height: 1.5;
-      margin-bottom: 14px;
+      line-height: 1.45;
+      margin-bottom: 10px;
     }
 
     .wifi-qr-wrap {
       display: flex;
       flex-direction: column;
       align-items: center;
-      margin-bottom: 14px;
-      padding: 14px 12px 11px;
+      margin-bottom: 10px;
+      padding: 11px 12px 9px;
       background: var(--card-2);
       border: 1px solid var(--border);
-      border-radius: 18px;
+      border-radius: 16px;
     }
     .wifi-qr-box {
-      width: 164px;
-      height: 164px;
+      width: 150px;
+      height: 150px;
       background: #ffffff;
-      border-radius: 14px;
-      padding: 8px;
+      border-radius: 13px;
+      padding: 7px;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -166,7 +166,7 @@
       border-radius: 6px;
     }
     .wifi-qr-cap {
-      margin-top: 8px;
+      margin-top: 6px;
       font-size: 12px;
       color: #d4d4d8;
       font-weight: 600;
@@ -175,9 +175,9 @@
     .wifi-box {
       background: var(--card-2);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 12px 14px;
-      margin-bottom: 13px;
+      border-radius: 15px;
+      padding: 10px 13px;
+      margin-bottom: 10px;
     }
     .wifi-row {
       display: flex;
@@ -186,8 +186,8 @@
       gap: 10px;
     }
     .wifi-row + .wifi-row {
-      margin-top: 10px;
-      padding-top: 10px;
+      margin-top: 8px;
+      padding-top: 8px;
       border-top: 1px solid rgba(255, 255, 255, 0.06);
     }
     .lbl {
@@ -218,7 +218,7 @@
 
     .primary-btn {
       width: 100%;
-      min-height: 48px;
+      min-height: 45px;
       border: none;
       border-radius: 999px;
       background: var(--green);
@@ -240,14 +240,14 @@
     }
 
     .steps {
-      margin-top: 13px;
+      margin-top: 10px;
       background: rgba(255, 255, 255, 0.035);
       border: 1px solid rgba(255, 255, 255, 0.06);
-      border-radius: 14px;
-      padding: 11px 13px;
-      font-size: 12.5px;
+      border-radius: 13px;
+      padding: 9px 12px;
+      font-size: 12.2px;
       color: #d4d4d8;
-      line-height: 1.65;
+      line-height: 1.55;
     }
     .steps strong { color: #fff; }
     .connect-link {
@@ -271,7 +271,7 @@
     }
 
     .radar-bar {
-      margin-top: 13px;
+      margin-top: 10px;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -292,12 +292,12 @@
     @keyframes spin { to { transform: rotate(360deg); } }
 
     .direct-links {
-      margin-top: 13px;
-      padding-top: 12px;
+      margin-top: 10px;
+      padding-top: 10px;
       border-top: 1px solid rgba(255, 255, 255, 0.07);
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
       text-align: center;
     }
     .direct-btn {
@@ -305,7 +305,7 @@
       align-items: center;
       justify-content: center;
       width: 100%;
-      min-height: 42px;
+      min-height: 40px;
       border-radius: 999px;
       border: 1px solid rgba(255, 255, 255, 0.15);
       background: rgba(255, 255, 255, 0.04);
@@ -2088,18 +2088,25 @@ return qrcode;
       var isIOS = /iPhone|iPad|iPod/i.test(ua);
       var isMicroMessenger = /MicroMessenger/i.test(ua);
 
+      function escHtml(val) {
+        return String(val == null ? '' : val).replace(/[&<>"']/g, function (c) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+      }
+
       if (cfg.s) {
+        var safeSsid = escHtml(cfg.s);
         document.getElementById('ssid-val').textContent = cfg.s;
         document.getElementById('wifi-qr-cap').textContent = '长按 / 扫码一键加入「' + cfg.s + '」';
         var s1 = document.getElementById('step-1-line');
         if (isAndroid && !isMicroMessenger) {
-          s1.innerHTML = '① <a class="connect-link" href="#connect-wifi" onclick="handleQuickConnectLink(event)">点此自动复制密码并打开系统 Wi-Fi 设置连接「' + cfg.s + '」 ↗</a>';
+          s1.innerHTML = '① <a class="connect-link" href="#connect-wifi" onclick="handleQuickConnectLink(event)">点此自动复制密码并打开系统 Wi-Fi 设置连接「' + safeSsid + '」 ↗</a>';
         } else if (isMicroMessenger) {
-          s1.innerHTML = '① <strong>长按上方二维码</strong>选「识别图中二维码」，或复制密码去系统 Wi-Fi 连接 <strong>「' + cfg.s + '」</strong>；';
+          s1.innerHTML = '① <strong>长按上方二维码</strong>选「识别图中二维码」，或复制密码去系统 Wi-Fi 连接 <strong>「' + safeSsid + '」</strong>；';
         } else if (isIOS) {
-          s1.innerHTML = '① 长按上方二维码<strong>存储到“照片”</strong>点右下角扫码标即可弹出系统加入确认，或复制密码到设置连接 <strong>「' + cfg.s + '」</strong>；';
+          s1.innerHTML = '① 长按上方二维码<strong>存储到“照片”</strong>点右下角扫码标即可弹出系统加入确认，或复制密码到设置连接 <strong>「' + safeSsid + '」</strong>；';
         } else {
-          s1.innerHTML = '① 用手机相机直接扫上方二维码弹出系统一键加入，或复制密码连接 <strong>「' + cfg.s + '」</strong>；';
+          s1.innerHTML = '① 用手机相机直接扫上方二维码弹出系统一键加入，或复制密码连接 <strong>「' + safeSsid + '」</strong>；';
         }
         var wifiPayload = buildWifiQrPayload(cfg.s, cfg.t, cfg.p);
         if (!renderWifiQrImg(wifiPayload)) {
@@ -2163,7 +2170,7 @@ return qrcode;
         }
         var btn = document.getElementById('copy-pwd-btn');
         btn.classList.add('copied');
-        btn.innerHTML = '<span>✓ 密码已复制！去连接「' + (cfg.s || 'Wi-Fi') + '」</span>';
+        btn.innerHTML = '<span>✓ 密码已复制！去连接「' + escHtml(cfg.s || 'Wi-Fi') + '」</span>';
         copyText(cfg.p, '密码已复制', afterCb);
       };
 
@@ -2197,18 +2204,59 @@ return qrcode;
         window.location.replace(dest + '/');
       }
 
-      function probeOnce(timeoutMs) {
+      var activeProbeCancel = null;
+
+      function probeOnce(timeoutMs, forcePreempt) {
         if (jumped || isPreview) return Promise.resolve(false);
+        if (activeProbeCancel) {
+          if (!forcePreempt) return Promise.resolve(false);
+          activeProbeCancel();
+        }
         return new Promise(function (resolve) {
           var settled = false;
+          var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          var img = null;
+
+          function cleanupSockets() {
+            if (activeProbeCancel === abortThisProbe) {
+              activeProbeCancel = null;
+            }
+            if (ctrl) {
+              try { ctrl.abort(); } catch (e) {}
+              ctrl = null;
+            }
+            if (img) {
+              img.onload = null;
+              img.onerror = null;
+              try { img.src = ''; } catch (e) {}
+              img = null;
+            }
+          }
+
+          function abortThisProbe() {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              cleanupSockets();
+              resolve(false);
+            }
+          }
+
+          activeProbeCancel = abortThisProbe;
+
           var timer = setTimeout(function () {
-            if (!settled) { settled = true; resolve(false); }
+            if (!settled) {
+              settled = true;
+              cleanupSockets();
+              resolve(false);
+            }
           }, timeoutMs || 700);
 
           function win(urlBase) {
             if (!settled) {
               settled = true;
               clearTimeout(timer);
+              cleanupSockets();
               enterPartyRoom(urlBase);
               resolve(true);
             }
@@ -2217,22 +2265,20 @@ return qrcode;
           var ts = Date.now() + '_' + Math.random().toString(36).slice(2, 6);
 
           try {
-            var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            var fTimer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 700) : null;
             fetch(targetUrl + '/api/ping?t=' + ts, {
               method: 'GET',
               mode: 'cors',
               cache: 'no-store',
               signal: ctrl ? ctrl.signal : undefined
             }).then(function (r) {
-              if (fTimer) clearTimeout(fTimer);
               if (r && r.ok) win(targetUrl);
             }).catch(function () {});
           } catch (e) {}
 
           try {
-            var img = new Image();
+            img = new Image();
             img.onload = function () { win(targetUrl); };
+            img.onerror = function () {};
             img.src = targetUrl + '/apple-touch-icon.png?t=' + ts;
           } catch (e) {}
         });
@@ -2248,20 +2294,23 @@ return qrcode;
       if (isPreview) {
         showWifiCard();
       } else {
-        probeOnce(650).then(function (ok) {
+        probeOnce(650, false).then(function (ok) {
           if (!ok && !jumped) showWifiCard();
         });
         setInterval(function () {
-          if (!jumped) probeOnce(850);
+          if (!jumped && !document.hidden) probeOnce(850, false);
         }, 1000);
         document.addEventListener('visibilitychange', function () {
-          if (!document.hidden && !jumped) probeOnce(900);
+          if (!document.hidden && !jumped) probeOnce(900, true);
+        });
+        window.addEventListener('pageshow', function () {
+          if (!jumped) probeOnce(900, true);
         });
         window.addEventListener('online', function () {
-          if (!jumped) setTimeout(function () { probeOnce(900); }, 250);
+          if (!jumped) setTimeout(function () { probeOnce(900, true); }, 180);
         });
         window.addEventListener('focus', function () {
-          if (!jumped) probeOnce(900);
+          if (!jumped) probeOnce(900, true);
         });
       }
     })();

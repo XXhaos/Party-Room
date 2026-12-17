@@ -262,11 +262,14 @@ class SpotifyCatalogClient:
         bak_file: Path,
         cache_file: Path,
         get_proxy_cb: Callable[[], str | None],
+        on_proxy_error_cb: Callable[[], None] | None = None,
     ) -> None:
         self.state_file = state_file
         self.bak_file = bak_file
         self.cache_file = cache_file
         self._get_proxy = get_proxy_cb
+        self._on_proxy_error = on_proxy_error_cb
+        self._last_proxy_err_mono: float = 0.0
 
         self._auth_lock = asyncio.Lock()
         self._client_token: str = ""
@@ -418,6 +421,18 @@ class SpotifyCatalogClient:
         http_proxy = eff if (eff and eff.startswith(("http://", "https://"))) else None
         return self._session, http_proxy
 
+    def _notify_proxy_error(self, exc: BaseException) -> None:
+        if self._on_proxy_error is None or not self._get_proxy():
+            return
+        if not isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+            return
+        now = time.monotonic()
+        if (now - self._last_proxy_err_mono) < 3.0:
+            return
+        self._last_proxy_err_mono = now
+        with contextlib.suppress(Exception):
+            self._on_proxy_error()
+
     async def _ensure_client_token(self, device_id: str, *, force: bool = False) -> str:
         now = time.monotonic()
         if not force and self._client_token and now < self._client_token_exp:
@@ -430,28 +445,32 @@ class SpotifyCatalogClient:
         req_pb = _pb_int(1, 1) + _pb_bytes(2, cdata_pb)
 
         sess, hp = await self._get_session()
-        async with sess.post(
-            "https://clienttoken.spotify.com/v1/clienttoken",
-            data=req_pb,
-            proxy=hp,
-            headers={
-                "Accept": "application/x-protobuf",
-                "Content-Type": "application/x-protobuf",
-                "User-Agent": GO_LIBRESPOT_UA,
-            },
-        ) as resp:
-            body = await resp.read()
-            if resp.status != 200:
-                raise RuntimeError(f"clienttoken HTTP {resp.status}")
-            parsed = _pb_parse(body)
-            if 2 not in parsed:
-                raise RuntimeError("clienttoken returned challenge/empty")
-            gt = _pb_parse(parsed[2][0])
-            tok = gt[1][0].decode("utf-8")
-            refresh_s = int(gt.get(3, [7200])[0] or 7200)
-            self._client_token = tok
-            self._client_token_exp = time.monotonic() + max(600, min(refresh_s - 120, 7200))
-            return tok
+        try:
+            async with sess.post(
+                "https://clienttoken.spotify.com/v1/clienttoken",
+                data=req_pb,
+                proxy=hp,
+                headers={
+                    "Accept": "application/x-protobuf",
+                    "Content-Type": "application/x-protobuf",
+                    "User-Agent": GO_LIBRESPOT_UA,
+                },
+            ) as resp:
+                body = await resp.read()
+                if resp.status != 200:
+                    raise RuntimeError(f"clienttoken HTTP {resp.status}")
+                parsed = _pb_parse(body)
+                if 2 not in parsed:
+                    raise RuntimeError("clienttoken returned challenge/empty")
+                gt = _pb_parse(parsed[2][0])
+                tok = gt[1][0].decode("utf-8")
+                refresh_s = int(gt.get(3, [7200])[0] or 7200)
+                self._client_token = tok
+                self._client_token_exp = time.monotonic() + max(600, min(refresh_s - 120, 7200))
+                return tok
+        except Exception as exc:
+            self._notify_proxy_error(exc)
+            raise
 
     async def get_tokens(self, *, invalidate: bool = False) -> tuple[str, str, str]:
         """Return (username, access_token, client_token) minted directly via pure-Python Login5."""
@@ -483,38 +502,42 @@ class SpotifyCatalogClient:
             }
 
             sess, hp = await self._get_session()
-            async with sess.post("https://login5.spotify.com/v3/login", data=req1, proxy=hp, headers=hdrs) as r1:
-                b1 = await r1.read()
-                if r1.status != 200:
-                    raise RuntimeError(f"Login5 HTTP {r1.status}")
-                m = _pb_parse(b1)
+            try:
+                async with sess.post("https://login5.spotify.com/v3/login", data=req1, proxy=hp, headers=hdrs) as r1:
+                    b1 = await r1.read()
+                    if r1.status != 200:
+                        raise RuntimeError(f"Login5 HTTP {r1.status}")
+                    m = _pb_parse(b1)
 
-            if 3 in m and 1 not in m:
-                login_ctx = m[5][0]
-                ch_list = _pb_parse(m[3][0]).get(1, [])
-                sols = bytearray()
-                for ch_raw in ch_list:
-                    ch_inner = _pb_parse(ch_raw)
-                    if 1 not in ch_inner:
-                        raise RuntimeError("Unsupported non-hashcash Login5 challenge")
-                    hc = _pb_parse(ch_inner[1][0])
-                    prefix = hc[1][0]
-                    length = int(hc[2][0])
-                    suf, ns = await asyncio.to_thread(_solve_hashcash, login_ctx, prefix, length)
-                    dur_pb = _pb_int(1, ns // 1_000_000_000) + _pb_int(2, ns % 1_000_000_000)
-                    hc_sol = _pb_bytes(1, suf) + _pb_bytes(2, dur_pb)
-                    sols += _pb_bytes(1, _pb_bytes(1, hc_sol))
-                req2 = (
-                    _pb_bytes(1, client_info_pb)
-                    + _pb_bytes(2, login_ctx)
-                    + _pb_bytes(3, bytes(sols))
-                    + _pb_bytes(100, stored_cred_pb)
-                )
-                async with sess.post("https://login5.spotify.com/v3/login", data=req2, proxy=hp, headers=hdrs) as r2:
-                    b2 = await r2.read()
-                    if r2.status != 200:
-                        raise RuntimeError(f"Login5 challenge HTTP {r2.status}")
-                    m = _pb_parse(b2)
+                if 3 in m and 1 not in m:
+                    login_ctx = m[5][0]
+                    ch_list = _pb_parse(m[3][0]).get(1, [])
+                    sols = bytearray()
+                    for ch_raw in ch_list:
+                        ch_inner = _pb_parse(ch_raw)
+                        if 1 not in ch_inner:
+                            raise RuntimeError("Unsupported non-hashcash Login5 challenge")
+                        hc = _pb_parse(ch_inner[1][0])
+                        prefix = hc[1][0]
+                        length = int(hc[2][0])
+                        suf, ns = await asyncio.to_thread(_solve_hashcash, login_ctx, prefix, length)
+                        dur_pb = _pb_int(1, ns // 1_000_000_000) + _pb_int(2, ns % 1_000_000_000)
+                        hc_sol = _pb_bytes(1, suf) + _pb_bytes(2, dur_pb)
+                        sols += _pb_bytes(1, _pb_bytes(1, hc_sol))
+                    req2 = (
+                        _pb_bytes(1, client_info_pb)
+                        + _pb_bytes(2, login_ctx)
+                        + _pb_bytes(3, bytes(sols))
+                        + _pb_bytes(100, stored_cred_pb)
+                    )
+                    async with sess.post("https://login5.spotify.com/v3/login", data=req2, proxy=hp, headers=hdrs) as r2:
+                        b2 = await r2.read()
+                        if r2.status != 200:
+                            raise RuntimeError(f"Login5 challenge HTTP {r2.status}")
+                        m = _pb_parse(b2)
+            except Exception as exc:
+                self._notify_proxy_error(exc)
+                raise
 
             if 1 not in m:
                 err_code = m.get(2, [-1])[0]
@@ -573,12 +596,21 @@ class SpotifyCatalogClient:
             }
             if headers:
                 hdrs.update(headers)
+            prev_proxy = self._get_proxy()
             sess, hp = await self._get_session()
-            async with sess.request(method, url, headers=hdrs, data=data, json=json_body, proxy=hp) as resp:
-                raw = await resp.read()
-                if resp.status == 401 and attempt == 0:
-                    continue
-                return resp.status, raw
+            try:
+                async with sess.request(method, url, headers=hdrs, data=data, json=json_body, proxy=hp) as resp:
+                    raw = await resp.read()
+                    if resp.status == 401 and attempt == 0:
+                        continue
+                    return resp.status, raw
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                self._notify_proxy_error(exc)
+                if attempt == 0 and prev_proxy:
+                    await asyncio.sleep(0.55)
+                    if self._get_proxy() != prev_proxy:
+                        continue
+                raise
         return 401, b""
 
     # ============ PATHFINDER SEARCH (WITH FAST IN-MEMORY LRU CACHE) ============
