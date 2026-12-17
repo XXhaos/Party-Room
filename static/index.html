@@ -719,6 +719,15 @@
       .sp-track-row:hover { background: rgba(255,255,255,0.09); }
     }
     .sp-track-row.playing { background: rgba(30,215,96,0.11); }
+    .sp-track-row.in-queue { background: rgba(30, 215, 96, 0.06); }
+    .short-card.in-queue {
+      outline: 1px solid rgba(30, 215, 96, 0.55);
+      background: rgba(30, 215, 96, 0.14);
+    }
+    .sp-card.in-queue {
+      outline: 1px solid rgba(30, 215, 96, 0.45);
+      background: rgba(30, 215, 96, 0.08);
+    }
     .sp-track-row.just-queued {
       background: rgba(30, 215, 96, 0.16) !important;
       transition: background 0.25s ease;
@@ -766,11 +775,18 @@
     }
     .sp-queue-btn.is-added {
       opacity: 1 !important;
-      background: rgba(30, 215, 96, 0.2) !important;
+      background: rgba(30, 215, 96, 0.18) !important;
       border-color: var(--green) !important;
       color: var(--green) !important;
-      pointer-events: none;
-      animation: queueCheckPop 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      cursor: pointer;
+      animation: queueCheckPop 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .sp-queue-btn.is-added:hover {
+        background: rgba(248, 113, 113, 0.16) !important;
+        border-color: #f87171 !important;
+        color: #fca5a5 !important;
+      }
     }
     @keyframes queueCheckPop {
       0% { transform: scale(0.86); }
@@ -3115,6 +3131,7 @@
       libraryLoadedForUser: null,
       searchTab: 'all',
       activeContext: null,
+      activeContextMeta: null,
       lastTrackUri: null,
       posBaseMs: 0,
       posBaseTs: performance.now(),
@@ -3272,8 +3289,47 @@
     }
 
     const trackMetaCache = new Map();
+    const queuedUriSet = new Set();
     let currentQueueList = [];
     let dragSrcIndex = null;
+
+    function syncQueuedTrackRowsDOM() {
+      document.querySelectorAll('.sp-track-row').forEach((row) => {
+        const u = row.getAttribute('data-uri') || '';
+        const inQ = Boolean(u && queuedUriSet.has(u));
+        row.classList.toggle('in-queue', inQ);
+        const btn = row.querySelector('.sp-queue-btn');
+        if (btn) {
+          btn.classList.toggle('is-added', inQ);
+          btn.textContent = inQ ? '✓ 已入队' : '+ 队列';
+          btn.title = inQ ? '已在队列中，再次点击取消入队' : '点击加入播放队列';
+        }
+      });
+      document.querySelectorAll('[data-single-uri]').forEach((card) => {
+        const u = card.getAttribute('data-single-uri') || '';
+        card.classList.toggle('in-queue', Boolean(u && queuedUriSet.has(u)));
+      });
+    }
+
+    function syncQueuedUriSetFromQueue(nextList) {
+      queuedUriSet.clear();
+      if (Array.isArray(nextList)) {
+        for (let i = 0; i < nextList.length; i++) {
+          const it = nextList[i];
+          if (!it || !it.uri) continue;
+          const qid = String(it.qid || '');
+          if (it.provider === 'queue' || (qid && !qid.startsWith('ctx:'))) {
+            queuedUriSet.add(String(it.uri));
+          }
+        }
+      }
+      syncQueuedTrackRowsDOM();
+    }
+
+    window.addEventListener('party:queue-updated', (ev) => {
+      const list = (ev.detail && Array.isArray(ev.detail.next_tracks)) ? ev.detail.next_tracks : currentQueueList;
+      syncQueuedUriSetFromQueue(list);
+    });
 
     function applySnapshot(snap) {
       if (!snap) return;
@@ -3844,19 +3900,29 @@
       if (state.stageView === 'nowplaying') {
         if (preferredMode === 'lyrics' && lyricsState.npMode === 'cover') {
           setNowPlayingMode('split');
+          PartyHistory.replace();
           return;
         }
         closeNowPlayingStage();
       } else {
+        PartyHistory.saveScroll();
         setNowPlayingMode(preferredMode);
         showStageView('nowplaying');
+        PartyHistory.push();
         requestAnimationFrame(() => syncActiveLyricsHighlight(currentInterpolatedMs(), true));
       }
     }
 
-    function closeNowPlayingStage() {
-      const backView = (state.prevStageView && state.prevStageView !== 'nowplaying') ? state.prevStageView : 'home';
-      showStageView(backView);
+    function closeNowPlayingStage(opts) {
+      const doClose = () => {
+        const backView = (state.prevStageView && state.prevStageView !== 'nowplaying') ? state.prevStageView : 'home';
+        showStageView(backView);
+      };
+      if (opts && opts.fromHistory) {
+        doClose();
+        return;
+      }
+      PartyHistory.popOrRun(doClose, 1);
     }
 
     function toggleMobileLyricsView(forceVal) {
@@ -3870,8 +3936,9 @@
       }
     }
 
-    /* ============ STAGE NAVIGATION ============ */
-    function showStageView(view) {
+    /* ============ STAGE NAVIGATION & UNIFIED SPA BACK-BUTTON ROUTER ============ */
+    function showStageView(view, opts) {
+      const options = opts || {};
       if (view !== state.stageView && state.stageView !== 'context' && state.stageView !== 'nowplaying') {
         state.prevStageView = state.stageView;
       }
@@ -3897,8 +3964,12 @@
       document.getElementById('pf-left-trigger')?.classList.toggle('np-open', view === 'nowplaying');
       document.getElementById('lyrics-toggle-btn')?.classList.toggle('active', view === 'nowplaying');
       const scEl = document.getElementById('stage-scroll');
-      scEl.scrollTop = 0;
-      scEl.classList.remove('is-scrolled');
+      if (!options.preserveScroll) {
+        scEl.scrollTop = 0;
+        scEl.classList.remove('is-scrolled');
+      } else {
+        scEl.classList.toggle('is-scrolled', scEl.scrollTop > 12);
+      }
     }
 
     (function initStageScrollWatcher() {
@@ -3909,15 +3980,39 @@
       }, { passive: true });
     })();
 
-    function goHome() {
+    function _applyRootHomeDOM() {
       state.activeContext = null;
+      state.activeContextMeta = null;
+      const inp = document.getElementById('global-search-input');
+      if (inp && inp.value) {
+        inp.value = '';
+        document.getElementById('global-search-clear')?.classList.remove('visible');
+      }
       showStageView('home');
-      if (window.innerWidth <= 860) switchMobilePane('home', false);
+      if (window.innerWidth <= 860) {
+        switchMobilePane('home', false, { fromHistory: true });
+      }
+    }
+
+    function goHome(opts) {
+      if (opts && opts.fromHistory) {
+        _applyRootHomeDOM();
+        return;
+      }
+      if (PartyHistory.depth() > 0) {
+        PartyHistory.rewindToRoot(_applyRootHomeDOM);
+        return;
+      }
+      _applyRootHomeDOM();
+      PartyHistory.replace();
     }
 
     function navigateBackFromContext() {
-      state.activeContext = null;
-      showStageView(state.prevStageView || 'home');
+      PartyHistory.popOrRun(() => {
+        state.activeContext = null;
+        state.activeContextMeta = null;
+        showStageView(state.prevStageView || 'home');
+      }, 1);
     }
 
     function toggleRightPane() {
@@ -3934,7 +4029,20 @@
       loadQueue();
     }
 
-    function switchMobilePane(target, triggerView = true) {
+    function switchMobilePane(target, triggerView = true, opts) {
+      const options = opts || {};
+      const prevPane = document.body.dataset.mobPane || 'home';
+      const prevStage = state.stageView || 'home';
+
+      if (!options.fromHistory && target === 'home' && triggerView) {
+        goHome();
+        return;
+      }
+
+      if (!options.fromHistory && prevPane !== 'queue') {
+        PartyHistory.saveScroll();
+      }
+
       document.body.dataset.mobPane = target;
       document.querySelectorAll('.mob-nav-btn').forEach(b => {
         b.classList.toggle('active', b.dataset.mob === target);
@@ -3949,11 +4057,29 @@
         stg.classList.add('mob-hidden');
         loadQueue();
       } else if (target === 'search') {
-        if (triggerView) showStageView('search');
-        const inp = document.getElementById('global-search-input');
-        if (inp) inp.focus({ preventScroll: true });
+        if (triggerView) showStageView('search', { preserveScroll: options.preserveScroll });
+        if (!options.fromHistory) {
+          const inp = document.getElementById('global-search-input');
+          if (inp) inp.focus({ preventScroll: true });
+        }
       } else {
-        if (triggerView) showStageView('home');
+        if (triggerView) showStageView('home', { preserveScroll: options.preserveScroll });
+      }
+
+      if (!options.fromHistory && triggerView) {
+        const wasSiblingTopTab = (
+          PartyHistory.depth() === 1 &&
+          (prevPane === 'search' || prevPane === 'queue') &&
+          prevStage !== 'context' &&
+          !PartyHistory.hasOverlayOpen()
+        );
+        if (target === prevPane && (target !== 'search' || prevStage === 'search')) {
+          PartyHistory.replace();
+        } else if (wasSiblingTopTab) {
+          PartyHistory.replace();
+        } else {
+          PartyHistory.push();
+        }
       }
     }
 
@@ -4093,9 +4219,11 @@
       const fabAction = isSingle
         ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
         : `event.stopPropagation(); playUri('${esc(it.uri)}')`;
+      const inQ = isSingle && queuedUriSet.has(it.uri);
       const prioAttr = idx < 8 ? 'fetchpriority="high" decoding="async"' : 'decoding="async"';
       return `
-        <div class="short-card"
+        <div class="short-card ${inQ ? 'in-queue' : ''}"
+             ${isSingle ? `data-single-uri="${esc(it.uri)}"` : ''}
              onmouseenter="setStageTint('${esc(it.color || '')}')"
              onclick="${clickAction}">
           <img class="short-cover" src="${esc(it.image_url || FALLBACK_COVER)}" ${prioAttr} onerror="onCoverErr(this)" alt="" />
@@ -4148,11 +4276,12 @@
       const fabAction = isSingle
         ? `queueDirectCard('${esc(it.uri)}', '${esc(it.name)}', '${esc(it.subtitle || '')}', '${esc(it.image_url || '')}', event)`
         : `event.stopPropagation(); playUri('${esc(it.uri)}')`;
+      const inQ = isSingle && queuedUriSet.has(it.uri);
       const loadAttr = eager
         ? (highPrio ? 'fetchpriority="high" decoding="async"' : 'decoding="async"')
         : 'loading="lazy" decoding="async"';
       return `
-        <div class="sp-card" onclick="${clickAction}">
+        <div class="sp-card ${inQ ? 'in-queue' : ''}" ${isSingle ? `data-single-uri="${esc(it.uri)}"` : ''} onclick="${clickAction}">
           <div class="sp-cover-wrap">
             <img class="sp-cover ${it.is_round ? 'round' : ''}" src="${esc(it.image_url || FALLBACK_COVER)}" ${loadAttr} onerror="onCoverErr(this)" alt="" />
             <button class="card-play-fab" onclick="${fabAction}" title="${isSingle ? '加入播放队列' : '立即播放'}">
@@ -4178,10 +4307,22 @@
     }
 
     /* ============ CONTEXT DETAIL (PLAYLIST / ALBUM / ARTIST) ============ */
-    async function openContext(uri, name, subtitle, img, color = '') {
+    async function openContext(uri, name, subtitle, img, color = '', opts) {
+      const options = opts || {};
+      const alreadyRenderedSameCtx = (
+        options.fromHistory &&
+        state.activeContext === uri &&
+        Boolean(document.querySelector('#ctx-tracks-wrap .track-list'))
+      );
+
+      if (!options.fromHistory) {
+        PartyHistory.saveScroll();
+      }
+
       state.activeContext = uri;
+      state.activeContextMeta = { uri, name, subtitle, img, color };
       if (color) setStageTint(color);
-      showStageView('context');
+      showStageView('context', { preserveScroll: alreadyRenderedSameCtx });
       if (window.innerWidth <= 860) {
         document.getElementById('right-pane').classList.remove('mob-active');
         document.getElementById('stage-pane').classList.remove('mob-hidden');
@@ -4191,6 +4332,15 @@
             b.classList.toggle('active', b.dataset.mob === 'home');
           });
         }
+      }
+
+      if (!options.fromHistory) {
+        PartyHistory.push();
+      }
+
+      if (alreadyRenderedSameCtx) {
+        syncQueuedTrackRowsDOM();
+        return;
       }
 
       const typeLabel = uri.includes(':album:') ? '专辑' : uri.includes(':artist:') ? '艺人' : '歌单';
@@ -4265,8 +4415,11 @@
         });
       }
       const artists = (t.artist_names || []).join('、');
+      const inQueue = Boolean(t && t.uri && queuedUriSet.has(t.uri));
+      const qBtnLabel = inQueue ? '✓ 已入队' : '+ 队列';
+      const qBtnTitle = inQueue ? '已在队列中，再次点击取消入队' : '点击加入播放队列';
       return `
-        <div class="sp-track-row ${isCur ? 'playing' : ''}" data-uri="${esc(t.uri)}" onclick="${onClickJs}">
+        <div class="sp-track-row ${isCur ? 'playing' : ''} ${inQueue ? 'in-queue' : ''}" data-uri="${esc(t.uri)}" onclick="${onClickJs}">
           <div class="sp-track-num">${isCur ? '♪' : num}</div>
           <div class="sp-track-main">
             <img class="sp-track-cover" src="${esc(t.album_cover_url || FALLBACK_COVER)}" loading="lazy" decoding="async" onerror="onCoverErr(this)" alt="" />
@@ -4276,7 +4429,7 @@
             </div>
           </div>
           <div class="sp-track-album">${esc(t.album_name || '')}</div>
-          <button class="sp-queue-btn" onclick="addToQueue('${esc(t.uri)}', '${esc(t.name)}', event)" title="加入播放队列">+ 队列</button>
+          <button class="sp-queue-btn ${inQueue ? 'is-added' : ''}" onclick="addToQueue('${esc(t.uri)}', '${esc(t.name)}', event)" title="${qBtnTitle}">${qBtnLabel}</button>
           <div class="sp-track-dur">${fmtMs(t.duration)}</div>
         </div>`;
     }
@@ -4304,9 +4457,18 @@
       }
     }
 
+    function _ensureMobileSearchPaneVisible() {
+      if (window.innerWidth <= 860 && document.body.dataset.mobPane !== 'search') {
+        switchMobilePane('search', false, { fromHistory: true, preserveScroll: true });
+      }
+    }
+
     function onSearchFocus() {
-      if (document.getElementById('global-search-input').value.trim()) {
+      if (document.getElementById('global-search-input').value.trim() && state.stageView !== 'search') {
+        if (document.body.dataset.mobPane !== 'queue') PartyHistory.saveScroll();
+        _ensureMobileSearchPaneVisible();
         showStageView('search');
+        PartyHistory.push();
       }
     }
 
@@ -4319,7 +4481,15 @@
         goHome();
         return;
       }
-      if (state.stageView !== 'search') showStageView('search');
+      if (state.stageView !== 'search' || (window.innerWidth <= 860 && document.body.dataset.mobPane === 'queue')) {
+        if (document.body.dataset.mobPane !== 'queue') PartyHistory.saveScroll();
+        _ensureMobileSearchPaneVisible();
+        showStageView('search');
+        PartyHistory.push();
+      } else {
+        _ensureMobileSearchPaneVisible();
+        PartyHistory.replace();
+      }
       window._srchTimer = setTimeout(() => doSearch(), 160);
     }
 
@@ -4336,6 +4506,7 @@
       ['all', 'tracks', 'playlists', 'albums', 'artists'].forEach(k => {
         document.getElementById('srch-chip-' + k).classList.toggle('active', k === tab);
       });
+      PartyHistory.replace();
       if (document.getElementById('global-search-input').value.trim()) doSearch();
     }
 
@@ -4382,16 +4553,19 @@
       const tab = state.searchTab;
       const curUri = state.status?.track?.uri;
       const cKey = `${tab}|${q.toLowerCase()}`;
+      if (activeSearchAbort) {
+        activeSearchAbort.abort();
+        activeSearchAbort = null;
+      }
+      const seq = ++activeSearchSeq;
       const cached = _getClientSearchCache(cKey);
       if (cached) {
         _renderSearchResultsDOM(tab, cached, curUri);
         return;
       }
 
-      if (activeSearchAbort) activeSearchAbort.abort();
       const ctrl = new AbortController();
       activeSearchAbort = ctrl;
-      const seq = ++activeSearchSeq;
 
       const box = document.getElementById('search-results-box');
       if (!box.children.length || box.querySelector('.empty-state')) {
@@ -4621,52 +4795,57 @@
       const lockEl = qBtn || targetEl;
       if (lockEl && lockEl.dataset.busy === '1') return;
 
-      const origLabel = qBtn ? (qBtn.dataset.origLabel || qBtn.textContent || '+ 队列') : '+ 队列';
-      if (qBtn && !qBtn.dataset.origLabel) qBtn.dataset.origLabel = origLabel;
       if (lockEl) lockEl.dataset.busy = '1';
-      if (qBtn) {
-        qBtn.classList.add('is-added');
-        qBtn.textContent = '✓ 已加';
-      }
-      if (rowEl) {
-        rowEl.classList.add('just-queued');
-        setTimeout(() => rowEl.classList.remove('just-queued'), 420);
+      const wasQueued = queuedUriSet.has(uri);
+      const hasActiveTrack = Boolean(state.status && state.status.track && state.status.track.uri);
+
+      // Optimistic toggle feedback (unless room is completely empty and will auto-start immediately)
+      if (wasQueued) {
+        queuedUriSet.delete(uri);
+        syncQueuedTrackRowsDOM();
+      } else if (hasActiveTrack || currentQueueList.length > 0) {
+        queuedUriSet.add(uri);
+        syncQueuedTrackRowsDOM();
+        if (rowEl) {
+          rowEl.classList.add('just-queued');
+          setTimeout(() => rowEl.classList.remove('just-queued'), 380);
+        }
+        if (window.PartyFireworks && (qBtn || targetEl)) {
+          window.PartyFireworks.celebrateElement(qBtn || targetEl);
+        }
       }
       navigator.vibrate?.(10);
-      if (window.PartyFireworks && (qBtn || targetEl)) {
-        window.PartyFireworks.celebrateElement(qBtn || targetEl);
-      }
 
       try {
         const track = trackMetaCache.get(uri) || null;
         const res = await api('/api/queue/add', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uri, track, position: 'end' }),
+          body: JSON.stringify({ uri, track, position: 'end', toggle: true }),
         });
         if (res && res.started_immediately && track) {
           _optimisticPreviewTrack(track);
         }
-        if (res && res.queue) renderQueueData(res.queue);
-        toast(res && res.started_immediately
-          ? `▶ 已开始播放: ${name}`
-          : `✓ 已加入播放队列: ${name}`);
-        setTimeout(() => {
-          if (lockEl) lockEl.dataset.busy = '0';
-        }, 320);
-        if (qBtn) {
-          setTimeout(() => {
-            qBtn.classList.remove('is-added');
-            qBtn.textContent = origLabel;
-          }, 1150);
+        if (res && res.queue) {
+          renderQueueData(res.queue);
+          syncQueuedUriSetFromQueue(res.queue.next_tracks);
+        }
+        if (res && res.action === 'removed') {
+          toast(`已取消入队: ${name}`);
+        } else if (res && res.started_immediately) {
+          toast(`▶ 已开始播放: ${name}`);
+        } else {
+          toast(`✓ 已加入播放队列: ${name}`);
         }
       } catch (e) {
-        if (lockEl) lockEl.dataset.busy = '0';
-        if (qBtn) {
-          qBtn.classList.remove('is-added');
-          qBtn.textContent = origLabel;
-        }
-        toast('加入队列失败: ' + e.message);
+        if (wasQueued) queuedUriSet.add(uri);
+        else queuedUriSet.delete(uri);
+        syncQueuedTrackRowsDOM();
+        toast('操作失败: ' + e.message);
+      } finally {
+        setTimeout(() => {
+          if (lockEl) lockEl.dataset.busy = '0';
+        }, 160);
       }
     }
 
@@ -4823,7 +5002,7 @@
       document.getElementById('wifi-pwd-input').disabled = (ws.security === 'NOPASS');
     }
 
-    function showShareQrPage() {
+    function _setShareQrPageDOM() {
       const box = document.getElementById('share-modal-box');
       box.classList.remove('settings-mode');
       box.classList.remove('wide');
@@ -4831,7 +5010,7 @@
       document.getElementById('share-qr-page').style.display = 'block';
     }
 
-    function openShareSettingsPage() {
+    function _setShareSettingsPageDOM() {
       const box = document.getElementById('share-modal-box');
       box.classList.remove('wide');
       box.classList.add('settings-mode');
@@ -4839,18 +5018,51 @@
       document.getElementById('share-settings-page').style.display = 'block';
     }
 
-    async function openQrModal() {
-      showShareQrPage();
+    function showShareQrPage(opts) {
+      const options = opts || {};
+      const modalOpen = document.getElementById('qr-modal')?.classList.contains('open');
+      const inSettings = modalOpen && document.getElementById('share-settings-page')?.style.display !== 'none';
+      if (!options.fromHistory && !options.internal && inSettings) {
+        PartyHistory.popOrRun(_setShareQrPageDOM, 1);
+        return;
+      }
+      _setShareQrPageDOM();
+    }
+
+    function openShareSettingsPage(opts) {
+      _setShareSettingsPageDOM();
+      if (!(opts && opts.fromHistory)) {
+        PartyHistory.push();
+      }
+    }
+
+    async function openQrModal(opts) {
+      const wasOpen = document.getElementById('qr-modal').classList.contains('open');
+      _setShareQrPageDOM();
       document.getElementById('qr-img-single').src = '/api/qrcode.svg?t=' + Date.now();
       document.getElementById('qr-modal').classList.add('open');
+      if (!wasOpen && !(opts && opts.fromHistory)) {
+        PartyHistory.push();
+      }
       try {
         const ws = await api('/api/wifi_share');
         renderWifiShareState(ws);
       } catch {}
     }
 
-    function closeQrModal() {
-      document.getElementById('qr-modal').classList.remove('open');
+    function closeQrModal(opts) {
+      const modal = document.getElementById('qr-modal');
+      if (!modal || !modal.classList.contains('open')) return;
+      if (opts && opts.fromHistory) {
+        modal.classList.remove('open');
+        _setShareQrPageDOM();
+        return;
+      }
+      const inSettings = document.getElementById('share-settings-page')?.style.display !== 'none';
+      PartyHistory.popOrRun(() => {
+        modal.classList.remove('open');
+        _setShareQrPageDOM();
+      }, inSettings ? 2 : 1);
     }
 
     async function saveWifiShareConfig() {
@@ -5007,9 +5219,14 @@
       onNetProxyModeChange();
     }
 
-    async function openNetModal() {
+    async function openNetModal(opts) {
+      const modal = document.getElementById('net-modal');
+      const wasOpen = modal.classList.contains('open');
       document.getElementById('net-test-box').style.display = 'none';
-      document.getElementById('net-modal').classList.add('open');
+      modal.classList.add('open');
+      if (!wasOpen && !(opts && opts.fromHistory)) {
+        PartyHistory.push();
+      }
       try {
         const data = await api('/api/network');
         renderNetModalData(data);
@@ -5018,8 +5235,14 @@
       }
     }
 
-    function closeNetModal() {
-      document.getElementById('net-modal').classList.remove('open');
+    function closeNetModal(opts) {
+      const modal = document.getElementById('net-modal');
+      if (!modal || !modal.classList.contains('open')) return;
+      if (opts && opts.fromHistory) {
+        modal.classList.remove('open');
+        return;
+      }
+      PartyHistory.popOrRun(() => modal.classList.remove('open'), 1);
     }
 
     async function runNetworkTest() {
@@ -5738,14 +5961,14 @@
         img.src = coverUrl;
       }
 
-      function openFullPlayer() {
+      function openFullPlayer(opts) {
         if (!isMobileViewport()) return;
         const sheet = document.getElementById('mob-np-sheet');
         const backdrop = document.getElementById('mob-np-backdrop');
         if (!sheet || !backdrop || _sheetOpen) return;
 
         _sheetOpen = true;
-        haptic(8);
+        if (!(opts && opts.fromHistory)) haptic(8);
         syncAllUI();
 
         sheet.style.transition = '';
@@ -5756,13 +5979,9 @@
         backdrop.classList.add('open');
         sheet.classList.add('open');
 
-        try {
-          if (!_historyPushed) {
-            const nextState = Object.assign({}, window.history.state || {}, { mobNowPlaying: true });
-            window.history.pushState(nextState, '');
-            _historyPushed = true;
-          }
-        } catch (_) {}
+        if (!(opts && opts.fromHistory)) {
+          PartyHistory.push();
+        }
       }
 
       function closeFullPlayer(opts) {
@@ -5770,10 +5989,14 @@
         const sheet = document.getElementById('mob-np-sheet');
         const backdrop = document.getElementById('mob-np-backdrop');
         if (!sheet || !backdrop) return;
+        if (!_sheetOpen) return;
 
-        const wasOpen = _sheetOpen;
+        if (!options.fromHistory && !options.silentHistory && PartyHistory.depth() > 0) {
+          PartyHistory.popOrRun(() => closeFullPlayer({ fromHistory: true }), 1);
+          return;
+        }
+
         _sheetOpen = false;
-
         sheet.style.transition = '';
         sheet.style.transform = '';
         backdrop.style.transition = '';
@@ -5781,15 +6004,6 @@
 
         sheet.classList.remove('open');
         backdrop.classList.remove('open');
-
-        if (wasOpen && !options.fromPopstate && _historyPushed) {
-          _historyPushed = false;
-          try {
-            if (window.history.state && window.history.state.mobNowPlaying) {
-              window.history.back();
-            }
-          } catch (_) {}
-        }
       }
 
       function bindMiniPlayerInteractions() {
@@ -6280,8 +6494,9 @@
         if (gotoQueue) {
           gotoQueue.addEventListener('click', () => {
             haptic(8);
-            closeFullPlayer();
-            switchMobilePane('queue');
+            closeFullPlayer({ silentHistory: true });
+            switchMobilePane('queue', true, { fromHistory: true });
+            PartyHistory.replace();
           });
         }
         if (gotoQr) {
@@ -6460,16 +6675,15 @@
         syncAllUI();
       });
 
-      window.addEventListener('popstate', () => {
-        if (_sheetOpen) {
-          _historyPushed = false;
-          closeFullPlayer({ fromPopstate: true });
-        }
-      });
-
       window.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape' && _sheetOpen) {
-          closeFullPlayer();
+        if (ev.key === 'Escape') {
+          if (document.getElementById('qr-modal')?.classList.contains('open')) {
+            closeQrModal();
+          } else if (document.getElementById('net-modal')?.classList.contains('open')) {
+            closeNetModal();
+          } else if (_sheetOpen) {
+            closeFullPlayer();
+          }
         }
       });
 
@@ -6478,7 +6692,7 @@
         if (isMobileViewport()) {
           syncAllUI();
         } else if (_sheetOpen) {
-          closeFullPlayer();
+          closeFullPlayer({ silentHistory: true });
         }
       });
 
@@ -6816,6 +7030,201 @@
       };
     })();
 
+    /* ============ UNIFIED SPA HISTORY & MOBILE HARDWARE-BACK ROUTER ============ */
+    const PartyHistory = (function initPartyHistory() {
+      let _depth = 0;
+      let _ready = false;
+      let _applying = false;
+
+      function captureSnap() {
+        const qrOpen = Boolean(document.getElementById('qr-modal')?.classList.contains('open'));
+        const qrSettings = qrOpen && document.getElementById('share-settings-page')?.style.display !== 'none';
+        const netOpen = Boolean(document.getElementById('net-modal')?.classList.contains('open'));
+        const sheetOpen = Boolean(window.MobileNowPlaying && window.MobileNowPlaying.isOpen && window.MobileNowPlaying.isOpen());
+        return {
+          stageView: state.stageView || 'home',
+          prevStageView: state.prevStageView || 'home',
+          mobPane: document.body.dataset.mobPane || 'home',
+          ctx: state.activeContextMeta ? Object.assign({}, state.activeContextMeta) : null,
+          searchQ: document.getElementById('global-search-input')?.value || '',
+          searchTab: state.searchTab || 'all',
+          npMode: lyricsState.npMode || 'split',
+          sheetOpen,
+          qrModal: qrOpen ? (qrSettings ? 'settings' : 'qr') : '',
+          netModal: netOpen,
+          scrollTop: document.getElementById('stage-scroll')?.scrollTop || 0,
+        };
+      }
+
+      function hasOverlayOpen() {
+        return Boolean(
+          document.getElementById('qr-modal')?.classList.contains('open') ||
+          document.getElementById('net-modal')?.classList.contains('open') ||
+          (window.MobileNowPlaying && window.MobileNowPlaying.isOpen && window.MobileNowPlaying.isOpen())
+        );
+      }
+
+      function writeHistory(mode) {
+        if (!_ready || _applying) return;
+        try {
+          const payload = { __partyNav: true, depth: _depth, snap: captureSnap() };
+          if (mode === 'push') window.history.pushState(payload, '');
+          else window.history.replaceState(payload, '');
+        } catch (_) {}
+      }
+
+      function saveScroll() {
+        if (!_ready || _applying) return;
+        try {
+          const cur = window.history.state;
+          if (cur && cur.__partyNav && cur.snap) {
+            cur.snap.scrollTop = document.getElementById('stage-scroll')?.scrollTop || 0;
+            window.history.replaceState(cur, '');
+          }
+        } catch (_) {}
+      }
+
+      function applySnap(snap) {
+        const s = snap || { stageView: 'home', mobPane: 'home', scrollTop: 0 };
+        _applying = true;
+        try {
+          // 1. Reconcile Modals
+          if (s.qrModal) {
+            const qrEl = document.getElementById('qr-modal');
+            if (qrEl && !qrEl.classList.contains('open')) {
+              openQrModal({ fromHistory: true });
+            }
+            if (s.qrModal === 'settings') _setShareSettingsPageDOM();
+            else _setShareQrPageDOM();
+          } else {
+            closeQrModal({ fromHistory: true });
+          }
+
+          if (s.netModal) {
+            const netEl = document.getElementById('net-modal');
+            if (netEl && !netEl.classList.contains('open')) {
+              openNetModal({ fromHistory: true });
+            }
+          } else {
+            closeNetModal({ fromHistory: true });
+          }
+
+          // 2. Reconcile Mobile Full-Screen Now Playing Sheet
+          if (window.MobileNowPlaying) {
+            if (s.sheetOpen && !window.MobileNowPlaying.isOpen()) {
+              window.MobileNowPlaying.open({ fromHistory: true });
+            } else if (!s.sheetOpen && window.MobileNowPlaying.isOpen()) {
+              window.MobileNowPlaying.close({ fromHistory: true });
+            }
+          }
+
+          // 3. Reconcile Search Input & Tabs
+          const inp = document.getElementById('global-search-input');
+          const clearBtn = document.getElementById('global-search-clear');
+          state.prevStageView = s.prevStageView || 'home';
+          if (s.searchTab && s.searchTab !== state.searchTab) {
+            state.searchTab = s.searchTab;
+            ['all', 'tracks', 'playlists', 'albums', 'artists'].forEach((k) => {
+              document.getElementById('srch-chip-' + k)?.classList.toggle('active', k === s.searchTab);
+            });
+          }
+          if (inp) {
+            const nextQ = s.stageView === 'home' ? '' : (s.searchQ || '');
+            if (inp.value !== nextQ) inp.value = nextQ;
+            clearBtn?.classList.toggle('visible', nextQ.length > 0);
+          }
+
+          // 4. Reconcile Stage View & Mobile Tab Pane
+          const targetView = s.stageView || 'home';
+          if (targetView === 'context' && s.ctx && s.ctx.uri) {
+            openContext(s.ctx.uri, s.ctx.name || '', s.ctx.subtitle || '', s.ctx.img || '', s.ctx.color || '', { fromHistory: true });
+          } else {
+            state.activeContext = null;
+            state.activeContextMeta = null;
+            if (targetView === 'nowplaying' && s.npMode) {
+              setNowPlayingMode(s.npMode);
+            }
+            showStageView(targetView, { preserveScroll: true });
+            if (targetView === 'search' && s.searchQ) {
+              const cKey = `${state.searchTab}|${s.searchQ.trim().toLowerCase()}`;
+              const hit = _getClientSearchCache(cKey);
+              if (hit) _renderSearchResultsDOM(state.searchTab, hit, state.status?.track?.uri);
+              else doSearch();
+            }
+          }
+
+          if (window.innerWidth <= 860) {
+            switchMobilePane(s.mobPane || 'home', false, { fromHistory: true, preserveScroll: true });
+          }
+
+          // 5. Restore saved scroll offset
+          const scEl = document.getElementById('stage-scroll');
+          if (scEl && typeof s.scrollTop === 'number') {
+            scEl.scrollTop = s.scrollTop;
+            scEl.classList.toggle('is-scrolled', s.scrollTop > 12);
+          }
+        } finally {
+          _applying = false;
+        }
+      }
+
+      window.addEventListener('popstate', (ev) => {
+        if (!_ready) return;
+        const st = ev.state;
+        if (st && st.__partyNav) {
+          _depth = typeof st.depth === 'number' ? st.depth : 0;
+          applySnap(st.snap);
+        } else {
+          _depth = 0;
+          applySnap({ stageView: 'home', mobPane: 'home', scrollTop: 0 });
+        }
+      });
+
+      return {
+        init() {
+          _ready = true;
+          _depth = 0;
+          writeHistory('replace');
+        },
+        depth: () => _depth,
+        hasOverlayOpen,
+        saveScroll,
+        push() {
+          if (!_ready || _applying) return;
+          _depth += 1;
+          writeHistory('push');
+        },
+        replace() {
+          writeHistory('replace');
+        },
+        popOrRun(fallbackFn, steps = 1) {
+          if (!_ready || _applying) {
+            if (fallbackFn) fallbackFn();
+            return;
+          }
+          const n = Math.max(1, Number(steps) || 1);
+          if (_depth > 0) {
+            window.history.go(-Math.min(n, _depth));
+          } else {
+            if (fallbackFn) fallbackFn();
+            writeHistory('replace');
+          }
+        },
+        rewindToRoot(fallbackFn) {
+          if (!_ready || _applying) {
+            if (fallbackFn) fallbackFn();
+            return;
+          }
+          if (_depth > 0) {
+            window.history.go(-_depth);
+          } else {
+            if (fallbackFn) fallbackFn();
+            writeHistory('replace');
+          }
+        },
+      };
+    })();
+
     /* ============ ZERO-WATERFALL INSTANT FIRST-FRAME BOOTSTRAP + /img/* SW CACHE ============ */
     (function hydrateInstantBoot() {
       let boot = window.__PARTY_BOOT__ || null;
@@ -6867,6 +7276,7 @@
       if (!window._bootHomeFetched) {
         loadHomeFeed('music-chip', false);
       }
+      PartyHistory.init();
     })();
 
     connectWS();

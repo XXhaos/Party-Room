@@ -2845,17 +2845,32 @@ class Orchestrator:
         }
 
     async def queue_add(
-        self, uri: str, track_hint: dict[str, Any] | None = None, *, position: str = "end"
-    ) -> tuple[dict[str, Any], bool]:
+        self,
+        uri: str,
+        track_hint: dict[str, Any] | None = None,
+        *,
+        position: str = "end",
+        toggle: bool = False,
+    ) -> tuple[dict[str, Any], str]:
         uri = uri.strip()
         if not uri.startswith(("spotify:track:", "spotify:episode:")):
             raise ValueError("仅支持将单曲或单集加入播放队列")
+
+        existing_in_custom = any(it.get("uri") == uri for it in self.custom_queue)
+        if existing_in_custom:
+            if toggle:
+                self.custom_queue = [it for it in self.custom_queue if it.get("uri") != uri]
+                self._save_shared_queue()
+                await self.broadcast_bridge_state()
+                return self.get_combined_queue(), "removed"
+            return self.get_combined_queue(), "exists"
+
         meta = await self._resolve_track_meta(uri, track_hint)
         # If no track is loaded at all, start playing immediately in detour mode (0 self-repeat pollution)
         if self.soloist.current_track is None and not self.custom_queue and self.soloist.is_configured:
             await self._play_single_in_detour(uri)
             await self.broadcast_bridge_state()
-            return self.get_combined_queue(), True
+            return self.get_combined_queue(), "started"
 
         item = {
             "qid": uuid.uuid4().hex[:10],
@@ -2869,10 +2884,11 @@ class Orchestrator:
             self.custom_queue.append(item)
         self._save_shared_queue()
         await self.broadcast_bridge_state()
-        return self.get_combined_queue(), False
+        return self.get_combined_queue(), "added"
 
     async def queue_remove(self, qid: str, uri: str = "") -> dict[str, Any]:
         qid = qid.strip()
+        target_uri = uri.strip()
         before = len(self.custom_queue)
         if qid and not qid.startswith("ctx:"):
             self.custom_queue = [it for it in self.custom_queue if it["qid"] != qid]
@@ -2880,8 +2896,13 @@ class Orchestrator:
                 self._save_shared_queue()
                 await self.broadcast_bridge_state()
                 return self.get_combined_queue()
+        elif not qid and target_uri:
+            self.custom_queue = [it for it in self.custom_queue if it.get("uri") != target_uri]
+            if len(self.custom_queue) != before:
+                self._save_shared_queue()
+                await self.broadcast_bridge_state()
+                return self.get_combined_queue()
         # Context item deletion
-        target_uri = uri.strip()
         if not target_uri and qid.startswith("ctx:"):
             parts = qid.split(":", 2)
             if len(parts) == 3:
@@ -4337,16 +4358,18 @@ def create_app(orch: Orchestrator) -> web.Application:
     async def handle_queue_add(req: web.Request) -> web.Response:
         body = await req.json()
         try:
-            q, started = await orch.queue_add(
+            q, action = await orch.queue_add(
                 str(body.get("uri") or ""),
                 body.get("track") if isinstance(body.get("track"), dict) else None,
                 position=str(body.get("position") or "end"),
+                toggle=bool(body.get("toggle", False)),
             )
             return json_fast_response(
                 req,
                 {
                     "ok": True,
-                    "started_immediately": started,
+                    "action": action,
+                    "started_immediately": action == "started",
                     "queue": orch.img_cache.rewrite_payload(q),
                 },
             )
