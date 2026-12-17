@@ -4923,17 +4923,21 @@
       if (fromIdx < toIdx) toIdx -= 1;
       toIdx = Math.max(0, Math.min(currentQueueList.length - 1, toIdx));
       if (fromIdx !== toIdx) {
-        await moveQueueItem(fromIdx, toIdx);
+        const srcEntry = currentQueueList[fromIdx];
+        await moveQueueItem(fromIdx, toIdx, srcEntry?.qid || '', srcEntry?.uri || '');
       }
     }
 
-    async function moveQueueItem(fromIndex, toIndex) {
+    async function moveQueueItem(fromIndex, toIndex, qid = '', uri = '') {
       if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return false;
       try {
+        const payload = { from_index: fromIndex, to_index: toIndex };
+        if (qid) payload.qid = qid;
+        if (uri) payload.uri = uri;
         const res = await api('/api/queue/reorder', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ from_index: fromIndex, to_index: toIndex }),
+          body: JSON.stringify(payload),
         });
         if (res && res.queue) renderQueueData(res.queue);
         return true;
@@ -5044,14 +5048,21 @@
     }
 
     async function playerCmd(cmd, body = {}) {
-      if (cmd === 'next' && currentQueueList.length > 0 && currentQueueList[0].track) {
-        _optimisticPreviewTrack(currentQueueList[0].track);
+      const reqBody = Object.assign({}, body);
+      if (cmd === 'next') {
+        const curUri = state.status?.track?.uri || '';
+        if (!reqBody.uri && !reqBody.expected_from_uri && curUri) {
+          reqBody.expected_from_uri = curUri;
+        }
+        if (currentQueueList.length > 0 && currentQueueList[0].track) {
+          _optimisticPreviewTrack(currentQueueList[0].track);
+        }
       }
       try {
         await api(`/api/ls/player/${cmd}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify(reqBody),
         });
       } catch (e) { toast(e.message); }
     }
@@ -5121,7 +5132,13 @@
         const res = await api('/api/queue/add', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uri, track, position: 'end', toggle: true }),
+          body: JSON.stringify({
+            uri,
+            track,
+            position: 'end',
+            toggle: true,
+            intent: wasQueued ? 'remove' : 'add',
+          }),
         });
         if (res && res.started_immediately && track) {
           _optimisticPreviewTrack(track);
@@ -5726,6 +5743,7 @@
 
         haptic(12, 0);
 
+        const srcEntry = _queueItems[fromIdx] || null;
         if (_queueItems.length > fromIdx) {
           const preview = _queueItems.slice();
           const [moved] = preview.splice(fromIdx, 1);
@@ -5734,7 +5752,7 @@
           renderQueueRowsDOM(preview);
         }
 
-        const ok = await moveQueueItem(fromIdx, 0);
+        const ok = await moveQueueItem(fromIdx, 0, srcEntry?.qid || '', srcEntry?.uri || '');
         if (ok) {
           toast(trackName ? `⤒ 已置顶为下一首: ${trackName}` : '⤒ 已置顶为下一首');
         } else {
@@ -6039,6 +6057,8 @@
         const toIdx = dragState.toIdx;
         const moved = dragState.moved;
         const deferred = dragState.deferredQueuePayload;
+        const draggedQid = dragState.originRow ? (dragState.originRow.getAttribute('data-qid') || '') : '';
+        const draggedUri = dragState.originRow ? (dragState.originRow.getAttribute('data-uri') || '') : '';
 
         if (dragState.ghostEl && dragState.ghostEl.parentNode) {
           dragState.ghostEl.parentNode.removeChild(dragState.ghostEl);
@@ -6069,7 +6089,7 @@
             renderQueueRowsDOM(optimistic);
           }
 
-          const ok = await moveQueueItem(fromIdx, toIdx);
+          const ok = await moveQueueItem(fromIdx, toIdx, draggedQid, draggedUri);
           if (!ok) loadQueue();
           return;
         }

@@ -967,8 +967,13 @@ class SoloistEngine:
                 now_m = time.monotonic()
                 manual_elapsed = now_m - self._last_manual_cmd_mono
                 auto_dup_recent = (now_m - self._last_auto_intercept_mono) < 0.85
-                manual_switch_recent = (
-                    manual_elapsed < 1.2
+                matches_manual_target = bool(
+                    self._manual_target_uri
+                    and new_uri == self._manual_target_uri
+                    and manual_elapsed < 10.0
+                )
+                manual_switch_recent = matches_manual_target or (
+                    manual_elapsed < 3.5
                     and self._manual_cmd_kind in ("play", "next", "prev", "auto_intercept")
                 )
                 is_gray_track_fast_fail = (
@@ -1034,8 +1039,14 @@ class SoloistEngine:
                 if self.current_track and prev_uri == next_tr["uri"]:
                     next_tr = self._merge_track_fields(next_tr, self.current_track)
                 now_m = time.monotonic()
-                manual_switch_recent = (
-                    (now_m - self._last_manual_cmd_mono) < 1.2
+                manual_elapsed = now_m - self._last_manual_cmd_mono
+                matches_manual_target = bool(
+                    self._manual_target_uri
+                    and next_tr["uri"] == self._manual_target_uri
+                    and manual_elapsed < 10.0
+                )
+                manual_switch_recent = matches_manual_target or (
+                    manual_elapsed < 3.5
                     and self._manual_cmd_kind in ("play", "next", "prev", "auto_intercept")
                 )
                 auto_dup_recent = (now_m - self._last_auto_intercept_mono) < 0.85
@@ -1293,6 +1304,7 @@ class SoloistEngine:
             else:
                 await self.send_cmd("play", await_ack=await_ack)
         finally:
+            self._last_manual_cmd_mono = time.monotonic()
             with contextlib.suppress(Exception):
                 await flush_task
         asyncio.create_task(self.send_cmd("get_queue", limit=50))
@@ -1340,6 +1352,7 @@ class SoloistEngine:
             else:
                 await self.send_cmd("skip_next")
         finally:
+            self._last_manual_cmd_mono = time.monotonic()
             with contextlib.suppress(Exception):
                 await flush_task
         asyncio.create_task(self.send_cmd("get_queue", limit=50))

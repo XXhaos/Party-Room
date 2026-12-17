@@ -3007,15 +3007,23 @@ class Orchestrator:
         *,
         position: str = "end",
         toggle: bool = False,
+        intent: str = "",
     ) -> tuple[dict[str, Any], str]:
         uri = uri.strip()
+        norm_intent = intent.strip().lower()
         if not uri.startswith(("spotify:track:", "spotify:episode:")):
             raise ValueError("仅支持将单曲或单集加入播放队列")
 
         async with self._state_lock:
             existing_in_custom = any(it.get("uri") == uri for it in self.custom_queue)
+            if norm_intent == "remove":
+                if existing_in_custom:
+                    self.custom_queue = [it for it in self.custom_queue if it.get("uri") != uri]
+                    self._save_shared_queue()
+                    await self.broadcast_bridge_state()
+                return self.get_combined_queue(), "removed"
             if existing_in_custom:
-                if toggle:
+                if toggle and norm_intent != "add":
                     self.custom_queue = [it for it in self.custom_queue if it.get("uri") != uri]
                     self._save_shared_queue()
                     await self.broadcast_bridge_state()
@@ -3108,11 +3116,30 @@ class Orchestrator:
                 await self.broadcast_bridge_state()
             return self.get_combined_queue()
 
-    async def queue_reorder(self, from_index: int, to_index: int) -> dict[str, Any]:
+    async def queue_reorder(self, from_index: int, to_index: int, qid: str = "", uri: str = "") -> dict[str, Any]:
+        qid = qid.strip()
+        uri = uri.strip()
         async with self._state_lock:
             combined = self.get_combined_queue()["next_tracks"]
             n = len(combined)
-            if n <= 1 or not (0 <= from_index < n) or not (0 <= to_index < n) or from_index == to_index:
+            if n <= 1:
+                return self.get_combined_queue()
+
+            # Resolve exact live index by qid when concurrent multi-user edits shifted indices mid-drag
+            if qid:
+                hit_idx = next((i for i, e in enumerate(combined) if e.get("qid") == qid), -1)
+                if hit_idx == -1 and qid.startswith("ctx:") and uri:
+                    hit_idx = next(
+                        (i for i, e in enumerate(combined) if str(e.get("qid") or "").startswith("ctx:") and e.get("uri") == uri),
+                        -1,
+                    )
+                if hit_idx == -1:
+                    # Target item was already played or removed by another guest while mid-drag
+                    return self.get_combined_queue()
+                from_index = hit_idx
+
+            to_index = max(0, min(n - 1, to_index)) if to_index >= 0 else to_index
+            if not (0 <= from_index < n) or not (0 <= to_index < n) or from_index == to_index:
                 return self.get_combined_queue()
 
             # Pure custom_queue reorder fast-path
@@ -3442,13 +3469,31 @@ class Orchestrator:
         async with self._state_lock:
             return await self._advance_next_unlocked(prepend_intercepted_uri=prepend_intercepted_uri)
 
-    async def player_next(self, target_uri: str = "") -> None:
+    async def player_next(self, target_uri: str = "", expected_from_uri: str = "") -> None:
+        expected_from_uri = expected_from_uri.strip()
         async with self._state_lock:
             if target_uri:
                 await self._queue_jump_unlocked("", target_uri)
+                self._last_skip_done_mono = time.monotonic()
                 return
+            now_m = time.monotonic()
+            recent_skip = (now_m - getattr(self, "_last_skip_done_mono", -100.0)) < 2.5
+            cur_uri = str(
+                (self._detour_active_uri if (self._in_custom_detour and self._detour_active_uri and recent_skip) else "")
+                or (self.soloist.current_track or {}).get("uri")
+                or ""
+            )
+            if expected_from_uri and recent_skip and (
+                expected_from_uri == getattr(self, "_last_skipped_from_uri", "")
+                or (cur_uri and cur_uri != expected_from_uri)
+            ):
+                # Idempotent co-skip: another guest already skipped `expected_from_uri` moments ago
+                return
+            skipped_origin_uri = cur_uri or expected_from_uri
             await self._downgrade_repeat_track_on_manual_skip_unlocked()
             if await self._advance_next_unlocked():
+                self._last_skipped_from_uri = skipped_origin_uri
+                self._last_skip_done_mono = time.monotonic()
                 return
             # Outside detour: if user deleted upcoming_queue[0], jump cleanly into first remaining track
             if self.soloist.upcoming_queue and self.skipped_context_uris:
@@ -3457,9 +3502,13 @@ class Orchestrator:
                     combined_next = self.get_combined_queue()["next_tracks"]
                     if combined_next:
                         await self._queue_jump_unlocked(combined_next[0]["qid"], combined_next[0]["uri"])
+                        self._last_skipped_from_uri = skipped_origin_uri
+                        self._last_skip_done_mono = time.monotonic()
                         return
             self._push_current_to_history(source="context")
             await self.soloist.cmd_next()
+            self._last_skipped_from_uri = skipped_origin_uri
+            self._last_skip_done_mono = time.monotonic()
 
     async def player_prev(self) -> None:
         async with self._state_lock:
@@ -4801,6 +4850,7 @@ def create_app(orch: Orchestrator) -> web.Application:
                 body.get("track") if isinstance(body.get("track"), dict) else None,
                 position=str(body.get("position") or "end"),
                 toggle=bool(body.get("toggle", False)),
+                intent=str(body.get("intent") or ""),
             )
             return json_fast_response(
                 req,
@@ -4821,7 +4871,12 @@ def create_app(orch: Orchestrator) -> web.Application:
 
     async def handle_queue_reorder(req: web.Request) -> web.Response:
         body = await req.json()
-        q = await orch.queue_reorder(int(body.get("from_index", -1)), int(body.get("to_index", -1)))
+        q = await orch.queue_reorder(
+            int(body.get("from_index", -1)),
+            int(body.get("to_index", -1)),
+            qid=str(body.get("qid") or ""),
+            uri=str(body.get("uri") or ""),
+        )
         return json_fast_response(req, {"ok": True, "queue": orch.img_cache.rewrite_payload(q)})
 
     async def handle_queue_clear(req: web.Request) -> web.Response:
@@ -4901,7 +4956,10 @@ def create_app(orch: Orchestrator) -> web.Application:
             elif cmd in ("pause", "stop"):
                 await orch.soloist.cmd_pause()
             elif cmd == "next":
-                await orch.player_next(target_uri=str(body.get("uri") or ""))
+                await orch.player_next(
+                    target_uri=str(body.get("uri") or ""),
+                    expected_from_uri=str(body.get("expected_from_uri") or ""),
+                )
             elif cmd == "prev":
                 await orch.player_prev()
             elif cmd == "seek":
