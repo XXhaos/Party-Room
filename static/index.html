@@ -671,6 +671,7 @@
       box-shadow: 0 12px 36px rgba(0,0,0,0.6);
       flex-shrink: 0;
     }
+    .ctx-hero-cover.is-artist { border-radius: 50%; }
     .ctx-hero-info { flex: 1; min-width: 200px; }
     .ctx-hero-type { font-size: 12px; font-weight: 700; color: #fff; margin-bottom: 6px; }
     .ctx-hero-title {
@@ -693,6 +694,58 @@
       transition: transform 0.14s, background 0.14s;
     }
     .big-green-play:hover { background: var(--green-hover); transform: scale(1.05); }
+    .artist-subtabs {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding: 2px 0 16px;
+      margin-bottom: 4px;
+    }
+    .artist-subtabs::-webkit-scrollbar { display: none; }
+    .artist-sec { margin-bottom: 30px; }
+    .artist-sec-sub {
+      font-size: 12px;
+      color: var(--subtext);
+      margin-top: 2px;
+    }
+    .load-more-bar {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 0 8px;
+      flex-wrap: wrap;
+    }
+    .load-more-btn {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.16);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 8px 18px;
+      border-radius: 999px;
+      cursor: pointer;
+      min-height: 36px;
+      transition: background 0.14s, border-color 0.14s, transform 0.12s;
+    }
+    .load-more-btn:hover {
+      background: rgba(255,255,255,0.14);
+      border-color: rgba(255,255,255,0.28);
+    }
+    .load-more-btn:active { transform: scale(0.97); }
+    .load-more-btn.ghost-green {
+      border-color: rgba(30, 215, 96, 0.42);
+      color: var(--green);
+      background: rgba(30, 215, 96, 0.08);
+    }
+    .infinite-status-foot {
+      text-align: center;
+      padding: 16px 8px 10px;
+      font-size: 12.5px;
+      color: var(--subtext);
+    }
 
     /* Track Rows (Spotify Table Style) */
     .track-table-head {
@@ -4142,6 +4195,14 @@
       if (!scEl) return;
       scEl.addEventListener('scroll', () => {
         scEl.classList.toggle('is-scrolled', scEl.scrollTop > 12);
+        const remain = scEl.scrollHeight - scEl.scrollTop - scEl.clientHeight;
+        if (remain < 460) {
+          if (state.stageView === 'search' && state.searchTab !== 'all') {
+            loadMoreSearchResults();
+          } else if (state.stageView === 'context' && typeof state.activeContext === 'string' && state.activeContext.startsWith('spotify:artist:')) {
+            maybeAutoLoadMoreArtistItems();
+          }
+        }
       }, { passive: true });
     })();
 
@@ -4399,7 +4460,7 @@
         </div>`;
     }
 
-    function renderHomeShelf(sec, idx) {
+    function renderHomeShelf(sec, idx, extraActionHtml = '') {
       let eyebrow = '';
       let mainTitle = sec.title || '为你推荐';
       if (mainTitle.startsWith('根据 ') && mainTitle.length > 5) {
@@ -4423,6 +4484,7 @@
               <button class="shelf-scroll-btn" onclick="scrollShelf(${jsAttr(trackId)}, -540)" title="向左滚动">‹</button>
               <button class="shelf-scroll-btn" onclick="scrollShelf(${jsAttr(trackId)}, 540)" title="向右滚动">›</button>
               <button id="${esc(moreBtnId)}" class="shelf-more-btn" onclick="toggleShelfExpand(${jsAttr(trackId)}, ${jsAttr(moreBtnId)})">显示全部</button>
+              ${extraActionHtml}
             </div>
           </div>
           <div id="${esc(trackId)}" class="shelf-track">
@@ -4471,9 +4533,18 @@
       btn.textContent = expanded ? '收起' : '显示全部';
     }
 
-    /* ============ CONTEXT DETAIL (PLAYLIST / ALBUM / ARTIST) ============ */
+    /* ============ CONTEXT DETAIL (PLAYLIST / ALBUM / ARTIST FULL DISCOGRAPHY) ============ */
     const contextTracksMemCache = new Map();
+    const artistCatalogMemCache = new Map();
     const CONTEXT_CACHE_TTL_MS = 300000;
+
+    const artistViewState = {
+      uri: '',
+      subTab: 'overview',
+      overviewTrackLimit: 20,
+      overviewAlbumsExpanded: false,
+      overviewPlaylistsExpanded: false,
+    };
 
     function _getCachedContextTracks(uri) {
       const hit = contextTracksMemCache.get(uri);
@@ -4492,6 +4563,714 @@
       if (contextTracksMemCache.size > 16) {
         const oldest = contextTracksMemCache.keys().next().value;
         contextTracksMemCache.delete(oldest);
+      }
+    }
+
+    function _getCachedArtistCatalog(uri) {
+      const hit = artistCatalogMemCache.get(uri);
+      if (!hit) return null;
+      if ((Date.now() - hit.ts) > CONTEXT_CACHE_TTL_MS) {
+        artistCatalogMemCache.delete(uri);
+        return null;
+      }
+      return hit.cat;
+    }
+
+    function _putCachedArtistCatalog(uri, cat) {
+      if (!uri || !cat) return;
+      if (artistCatalogMemCache.has(uri)) artistCatalogMemCache.delete(uri);
+      artistCatalogMemCache.set(uri, { ts: Date.now(), cat });
+      if (artistCatalogMemCache.size > 16) {
+        const oldest = artistCatalogMemCache.keys().next().value;
+        artistCatalogMemCache.delete(oldest);
+      }
+    }
+
+    function _normArtistKey(s) {
+      return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    }
+
+    function _isCjkVariantSameName(a, b) {
+      const sa = String(a || '').trim();
+      const sb = String(b || '').trim();
+      if (!sa || !sb) return false;
+      if (sa.toLowerCase() === sb.toLowerCase()) return true;
+      if (sa.length === sb.length && sa.length >= 2 && /[\u4e00-\u9fff]/.test(sa) && /[\u4e00-\u9fff]/.test(sb)) {
+        let same = 0;
+        for (let i = 0; i < sa.length; i++) {
+          if (sa[i] === sb[i]) same++;
+        }
+        if (same >= Math.ceil(sa.length / 2)) return true;
+      }
+      return false;
+    }
+
+    function _artistListMatchesAliases(artistNames, aliases, primaryName) {
+      if (!Array.isArray(artistNames) || !artistNames.length) return false;
+      for (let i = 0; i < artistNames.length; i++) {
+        const an = String(artistNames[i] || '').trim();
+        if (!an) continue;
+        if (aliases.has(_normArtistKey(an)) || _isCjkVariantSameName(an, primaryName)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function _makeTrackDedupSig(t) {
+      const nm = String(t?.name || '').trim().toLowerCase();
+      const al = String(t?.album_name || '').trim().toLowerCase();
+      return nm ? `${nm}|${al}` : '';
+    }
+
+    function _appendUniqueArtistTracks(cat, rawTracks, enforceAliasFilter = true) {
+      let added = 0;
+      if (!Array.isArray(rawTracks)) return 0;
+      for (let i = 0; i < rawTracks.length; i++) {
+        const item = rawTracks[i];
+        const t = (item && item.track) ? item.track : item;
+        if (!t || !t.uri || !t.name) continue;
+        if (cat.seenTrackUris.has(t.uri)) continue;
+        if (enforceAliasFilter && t.artist_names && t.artist_names.length > 0) {
+          if (!_artistListMatchesAliases(t.artist_names, cat.aliases, cat.primaryName)) {
+            continue;
+          }
+        }
+        const sig = _makeTrackDedupSig(t);
+        if (sig && cat.seenTrackSigs.has(sig)) continue;
+        cat.seenTrackUris.add(t.uri);
+        if (sig) cat.seenTrackSigs.add(sig);
+        cat.tracks.push(t);
+        added++;
+      }
+      return added;
+    }
+
+    function _appendUniqueArtistAlbums(cat, rawAlbums, enforceAliasFilter = true) {
+      let added = 0;
+      if (!Array.isArray(rawAlbums)) return 0;
+      for (let i = 0; i < rawAlbums.length; i++) {
+        const a = rawAlbums[i];
+        if (!a || !a.uri || !a.name || cat.seenAlbumUris.has(a.uri)) continue;
+        if (enforceAliasFilter && Array.isArray(a.artist_names) && a.artist_names.length > 0) {
+          if (!_artistListMatchesAliases(a.artist_names, cat.aliases, cat.primaryName)) {
+            continue;
+          }
+        }
+        cat.seenAlbumUris.add(a.uri);
+        const yr = a.year ? `${a.year} · ` : '';
+        const arts = (a.artist_names || []).join('、') || cat.canonName || cat.primaryName;
+        cat.albums.push({
+          uri: a.uri,
+          name: a.name,
+          subtitle: `${yr}${arts}`,
+          image_url: a.image_url || '',
+          year: Number(a.year || 0),
+        });
+        added++;
+      }
+      return added;
+    }
+
+    function _appendUniqueArtistPlaylists(cat, rawPlaylists) {
+      let added = 0;
+      if (!Array.isArray(rawPlaylists)) return 0;
+      for (let i = 0; i < rawPlaylists.length; i++) {
+        const p = rawPlaylists[i];
+        if (!p || !p.uri || !p.name || cat.seenPlaylistUris.has(p.uri)) continue;
+        cat.seenPlaylistUris.add(p.uri);
+        cat.playlists.push({
+          uri: p.uri,
+          name: p.name,
+          subtitle: formatPlaylistSub(p.owner_username, p.length),
+          image_url: p.image_url || '',
+          owner_username: p.owner_username || '',
+        });
+        added++;
+      }
+      return added;
+    }
+
+    function _isOfficialArtistAnthologyPlaylist(p, cat) {
+      if (!p || !p.uri || !p.name) return false;
+      const owner = String(p.owner_username || '').trim().toLowerCase();
+      const isSpotifyOwned = owner === 'spotify' || p.uri.startsWith('spotify:playlist:37i9dQZF1D');
+      if (!isSpotifyOwned) return false;
+      const title = String(p.name || '').trim();
+      const tl = title.toLowerCase();
+      if (/电台|電台|\bradio\b|合辑|合輯|\bmix\b/.test(tl)) return false;
+      const isAnthologyPattern = (
+        tl.startsWith('this is ') ||
+        tl.includes('音乐全纪录') ||
+        tl.includes('音樂全紀錄') ||
+        title.startsWith('最愛') ||
+        title.startsWith('最爱') ||
+        tl.startsWith('best of ')
+      );
+      if (!isAnthologyPattern) return false;
+      for (const al of cat.aliases) {
+        if (al && tl.includes(al)) return true;
+      }
+      return _isCjkVariantSameName(
+        title.replace(/this is|音乐全纪录|音樂全紀錄|最愛\.+|最爱\.+|best of/gi, '').trim(),
+        cat.primaryName
+      );
+    }
+
+    async function fetchArtistFullCatalog(uri, artistName) {
+      const primaryName = String(artistName || '').trim();
+      const cat = {
+        uri,
+        primaryName,
+        canonName: primaryName,
+        aliases: new Set(_normArtistKey(primaryName) ? [_normArtistKey(primaryName)] : []),
+        tracks: [],
+        seenTrackUris: new Set(),
+        seenTrackSigs: new Set(),
+        trackSearchQuery: primaryName ? `artist:"${primaryName}"` : '',
+        trackOffset: 0,
+        trackTotal: 0,
+        tracksExhausted: false,
+        loadingMoreTracks: false,
+        albums: [],
+        seenAlbumUris: new Set(),
+        albumSearchQuery: primaryName,
+        albumOffset: 0,
+        albumTotal: 0,
+        albumsExhausted: false,
+        loadingMoreAlbums: false,
+        playlists: [],
+        seenPlaylistUris: new Set(),
+        playlistSearchQuery: primaryName,
+        playlistOffset: 0,
+        playlistTotal: 0,
+        playlistsExhausted: false,
+        loadingMorePlaylists: false,
+      };
+
+      const safeJson = (p) => p.catch(() => null);
+      const [ctxRes, srchTr0, srchAl0, srchPl0] = await Promise.all([
+        safeJson(api(`/api/context_tracks?uri=${encodeURIComponent(uri)}`)),
+        primaryName
+          ? safeJson(api(`/api/ls/search/tracks?q=${encodeURIComponent(`artist:"${primaryName}"`)}&limit=50&offset=0`))
+          : Promise.resolve(null),
+        primaryName
+          ? safeJson(api(`/api/ls/search/albums?q=${encodeURIComponent(primaryName)}&limit=50&offset=0`))
+          : Promise.resolve(null),
+        primaryName
+          ? safeJson(api(`/api/ls/search/playlists?q=${encodeURIComponent(primaryName)}&limit=20&offset=0`))
+          : Promise.resolve(null),
+      ]);
+
+      // 1. Discover canonical artist aliases (handles Simplified <-> Traditional Chinese like 徐佳莹 <-> 徐佳瑩)
+      const soloCounts = new Map();
+      const ctxTracks = (ctxRes && Array.isArray(ctxRes.tracks)) ? ctxRes.tracks : [];
+      for (const entry of ctxTracks) {
+        const anList = entry?.track?.artist_names || [];
+        if (anList.length === 1 && anList[0]) {
+          cat.aliases.add(_normArtistKey(anList[0]));
+          soloCounts.set(anList[0], (soloCounts.get(anList[0]) || 0) + 3);
+        } else {
+          for (const an of anList) {
+            if (_isCjkVariantSameName(an, primaryName)) {
+              cat.aliases.add(_normArtistKey(an));
+              soloCounts.set(an, (soloCounts.get(an) || 0) + 2);
+            }
+          }
+        }
+      }
+
+      let trPage = srchTr0;
+      if (primaryName && (!trPage || !Array.isArray(trPage.items) || trPage.items.length === 0)) {
+        cat.trackSearchQuery = primaryName;
+        trPage = await safeJson(api(`/api/ls/search/tracks?q=${encodeURIComponent(primaryName)}&limit=50&offset=0`));
+      }
+
+      const trItems = (trPage && Array.isArray(trPage.items)) ? trPage.items : [];
+      for (const it of trItems) {
+        const anList = it?.artist_names || [];
+        if (anList.length === 1 && anList[0]) {
+          soloCounts.set(anList[0], (soloCounts.get(anList[0]) || 0) + 1);
+        } else {
+          for (const an of anList) {
+            if (_isCjkVariantSameName(an, primaryName)) {
+              soloCounts.set(an, (soloCounts.get(an) || 0) + 1);
+            }
+          }
+        }
+      }
+
+      let bestAlias = primaryName;
+      let bestScore = 0;
+      for (const [cand, cnt] of soloCounts.entries()) {
+        if (cnt >= 2 || _isCjkVariantSameName(cand, primaryName)) {
+          cat.aliases.add(_normArtistKey(cand));
+          if (cnt > bestScore) {
+            bestScore = cnt;
+            bestAlias = cand;
+          }
+        }
+      }
+      if (bestAlias) cat.canonName = bestAlias;
+
+      // 2. Merge playlists (and query canonical alias if different so official Spotify anthology is found!)
+      if (srchPl0 && Array.isArray(srchPl0.items)) {
+        _appendUniqueArtistPlaylists(cat, srchPl0.items);
+        cat.playlistOffset = srchPl0.items.length;
+        cat.playlistTotal = Number(srchPl0.total || srchPl0.items.length);
+        cat.playlistsExhausted = srchPl0.items.length < 20 || cat.playlistOffset >= cat.playlistTotal;
+      } else {
+        cat.playlistsExhausted = true;
+      }
+
+      if (cat.canonName && _normArtistKey(cat.canonName) !== _normArtistKey(primaryName)) {
+        cat.playlistSearchQuery = cat.canonName;
+        const canonPl = await safeJson(api(`/api/ls/search/playlists?q=${encodeURIComponent(cat.canonName)}&limit=20&offset=0`));
+        if (canonPl && Array.isArray(canonPl.items)) {
+          // Prepend official Spotify playlists to top of playlists shelf
+          const combinedPl = canonPl.items.concat(cat.playlists);
+          cat.playlists = [];
+          cat.seenPlaylistUris.clear();
+          _appendUniqueArtistPlaylists(cat, combinedPl);
+          cat.playlistOffset = canonPl.items.length;
+          cat.playlistTotal = Math.max(cat.playlistTotal, Number(canonPl.total || 0));
+          cat.playlistsExhausted = canonPl.items.length < 20 || cat.playlistOffset >= cat.playlistTotal;
+        }
+      }
+
+      // 3. Seed #1..#N official artistview top tracks first
+      _appendUniqueArtistTracks(cat, ctxTracks, false);
+
+      // 4. Boost with official Spotify "This Is <Artist> / <Artist> 音乐全纪录 / 最愛..." curated hits!
+      const anthology = cat.playlists.find((p) => _isOfficialArtistAnthologyPlaylist(p, cat));
+      if (anthology && anthology.uri) {
+        const anthTracksRes = await safeJson(api(`/api/context_tracks?uri=${encodeURIComponent(anthology.uri)}`));
+        if (anthTracksRes && Array.isArray(anthTracksRes.tracks)) {
+          _appendUniqueArtistTracks(cat, anthTracksRes.tracks, true);
+        }
+      }
+
+      // 5. Append artist search tracks & set pagination cursor
+      const beforeSearchLen = cat.tracks.length;
+      _appendUniqueArtistTracks(cat, trItems, cat.aliases.size > 0);
+      if (cat.tracks.length === 0 && trItems.length > 0) {
+        _appendUniqueArtistTracks(cat, trItems, false);
+      }
+      cat.trackOffset = trItems.length;
+      cat.trackTotal = Number((trPage && trPage.total) || trItems.length);
+      cat.tracksExhausted = trItems.length < 50 || cat.trackOffset >= cat.trackTotal;
+
+      // If first page was mostly duplicates of anthology, eagerly pre-fetch page 2 so deep cuts are ready
+      if (!cat.tracksExhausted && (cat.tracks.length - beforeSearchLen) < 10 && cat.tracks.length < 45) {
+        const trPage2 = await safeJson(
+          api(`/api/ls/search/tracks?q=${encodeURIComponent(cat.trackSearchQuery)}&limit=50&offset=${cat.trackOffset}`)
+        );
+        const items2 = (trPage2 && Array.isArray(trPage2.items)) ? trPage2.items : [];
+        _appendUniqueArtistTracks(cat, items2, cat.aliases.size > 0);
+        cat.trackOffset += items2.length;
+        if (items2.length < 50 || cat.trackOffset >= cat.trackTotal) {
+          cat.tracksExhausted = true;
+        }
+      }
+
+      // 6. Populate artist albums & singles (filtered to matching artist aliases)
+      const alItems = (srchAl0 && Array.isArray(srchAl0.items)) ? srchAl0.items : [];
+      _appendUniqueArtistAlbums(cat, alItems, cat.aliases.size > 0);
+      if (cat.albums.length === 0 && alItems.length > 0) {
+        _appendUniqueArtistAlbums(cat, alItems, false);
+      }
+      cat.albumOffset = alItems.length;
+      cat.albumTotal = Number((srchAl0 && srchAl0.total) || alItems.length);
+      cat.albumsExhausted = alItems.length < 50 || cat.albumOffset >= cat.albumTotal;
+
+      _putCachedArtistCatalog(uri, cat);
+      return cat;
+    }
+
+    function _renderArtistSubTabsDOM(cat) {
+      const box = document.getElementById('artist-subtabs-box');
+      if (!box || !cat) return;
+      const cur = artistViewState.subTab || 'overview';
+      const trCountLbl = cat.tracks.length ? ` (${cat.tracks.length}${!cat.tracksExhausted ? '+' : ''})` : '';
+      const alCountLbl = cat.albums.length ? ` (${cat.albums.length}${!cat.albumsExhausted ? '+' : ''})` : '';
+      const plCountLbl = cat.playlists.length ? ` (${cat.playlists.length}${!cat.playlistsExhausted ? '+' : ''})` : '';
+      box.innerHTML = `
+        <div class="artist-subtabs">
+          <button type="button" class="chip ${cur === 'overview' ? 'active' : ''}" onclick="setArtistSubTab('overview')">概览</button>
+          <button type="button" class="chip ${cur === 'tracks' ? 'active' : ''}" onclick="setArtistSubTab('tracks')">全部歌曲${esc(trCountLbl)}</button>
+          ${cat.albums.length ? `<button type="button" class="chip ${cur === 'albums' ? 'active' : ''}" onclick="setArtistSubTab('albums')">专辑与单曲${esc(alCountLbl)}</button>` : ''}
+          ${cat.playlists.length ? `<button type="button" class="chip ${cur === 'playlists' ? 'active' : ''}" onclick="setArtistSubTab('playlists')">精选歌单${esc(plCountLbl)}</button>` : ''}
+        </div>`;
+    }
+
+    function _renderArtistTrackTableHTML(tracksSlice, startNum = 1, listId = '') {
+      const curUri = state.status?.track?.uri;
+      const rows = tracksSlice.map((t, i) =>
+        renderSpotifyTrackRow(t, startNum + i, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)
+      ).join('');
+      return `
+        <div class="track-table-head">
+          <div style="text-align:center;">#</div>
+          <div>标题</div>
+          <div>专辑</div>
+          <div></div>
+          <div style="text-align:right;">时长</div>
+        </div>
+        <div ${listId ? `id="${esc(listId)}"` : ''} class="track-list">${rows}</div>`;
+    }
+
+    function _renderArtistCatalogDOM(cat) {
+      const wrap = document.getElementById('ctx-tracks-wrap');
+      if (!wrap || !cat) return;
+      _renderArtistSubTabsDOM(cat);
+      const tab = artistViewState.subTab || 'overview';
+      const dispName = cat.canonName || cat.primaryName || '该艺人';
+
+      if (tab === 'tracks') {
+        if (!cat.tracks.length) {
+          wrap.innerHTML = '<div class="empty-state">暂未找到该艺人的可播歌曲</div>';
+          return;
+        }
+        const footHtml = cat.tracksExhausted
+          ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.tracks.length} 首歌曲</div>`
+          : `<div id="artist-inf-foot" class="load-more-bar">
+               <button type="button" class="load-more-btn" onclick="loadMoreArtistTracks()">加载更多歌曲（已显示 ${cat.tracks.length} 首） ▾</button>
+             </div>`;
+        wrap.innerHTML = `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <div>
+                <h2 class="shelf-title">${esc(dispName)} · 全部热门与代表曲目</h2>
+                <div class="artist-sec-sub">单击任意歌曲加入播放队列，已入队歌曲再次单击即可取消 · 下滑自动加载更多</div>
+              </div>
+            </div>
+            ${_renderArtistTrackTableHTML(cat.tracks, 1, 'artist-tracks-list')}
+            ${footHtml}
+          </div>`;
+        syncQueuedTrackRowsDOM();
+        return;
+      }
+
+      if (tab === 'albums') {
+        if (!cat.albums.length) {
+          wrap.innerHTML = '<div class="empty-state">暂无专辑与单曲</div>';
+          return;
+        }
+        const footHtml = cat.albumsExhausted
+          ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.albums.length} 张专辑与单曲</div>`
+          : `<div id="artist-inf-foot" class="load-more-bar">
+               <button type="button" class="load-more-btn" onclick="loadMoreArtistAlbums()">加载更多专辑与单曲 ▾</button>
+             </div>`;
+        wrap.innerHTML = `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <h2 class="shelf-title">${esc(dispName)} · 专辑与单曲</h2>
+            </div>
+            <div id="artist-albums-grid" class="shelf-track expanded-grid">
+              ${cat.albums.map((al, i) => renderSpotifyCard(al, i < 12, false)).join('')}
+            </div>
+            ${footHtml}
+          </div>`;
+        return;
+      }
+
+      if (tab === 'playlists') {
+        if (!cat.playlists.length) {
+          wrap.innerHTML = '<div class="empty-state">暂无相关精选歌单</div>';
+          return;
+        }
+        const footHtml = cat.playlistsExhausted
+          ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.playlists.length} 个精选歌单</div>`
+          : `<div id="artist-inf-foot" class="load-more-bar">
+               <button type="button" class="load-more-btn" onclick="loadMoreArtistPlaylists()">加载更多精选歌单 ▾</button>
+             </div>`;
+        wrap.innerHTML = `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <h2 class="shelf-title">${esc(dispName)} · 相关精选歌单</h2>
+            </div>
+            <div id="artist-playlists-grid" class="shelf-track expanded-grid">
+              ${cat.playlists.map((pl, i) => renderSpotifyCard(pl, i < 12, false)).join('')}
+            </div>
+            ${footHtml}
+          </div>`;
+        return;
+      }
+
+      // Default: 'overview' (Popular songs + expandable inline + Albums grid + Playlists grid)
+      let html = '';
+      if (cat.tracks.length) {
+        const lim = Math.min(cat.tracks.length, Math.max(20, artistViewState.overviewTrackLimit || 20));
+        const visibleTracks = cat.tracks.slice(0, lim);
+        const hasMoreTracks = (lim < cat.tracks.length) || !cat.tracksExhausted;
+        html += `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <div>
+                <h2 class="shelf-title">热门歌曲</h2>
+                <div class="artist-sec-sub">已聚合官方热门榜单与精选代表作</div>
+              </div>
+              <div class="shelf-actions">
+                <button type="button" class="shelf-more-btn" onclick="setArtistSubTab('tracks')">查看全部歌曲 (${cat.tracks.length}${!cat.tracksExhausted ? '+' : ''}) →</button>
+              </div>
+            </div>
+            ${_renderArtistTrackTableHTML(visibleTracks, 1, 'artist-overview-tracks-list')}
+            ${hasMoreTracks ? `
+              <div class="load-more-bar">
+                <button type="button" id="artist-expand-tracks-btn" class="load-more-btn" onclick="expandArtistOverviewTracks()">
+                  展开更多「${esc(dispName)}」歌曲（当前显示 ${lim} / ${cat.tracks.length}${!cat.tracksExhausted ? '+' : ''} 首） ▾
+                </button>
+                <button type="button" class="load-more-btn ghost-green" onclick="setArtistSubTab('tracks')">
+                  进入全部歌曲无限下滑 →
+                </button>
+              </div>` : ''}
+          </div>`;
+      }
+
+      if (cat.albums.length) {
+        const showAllAl = artistViewState.overviewAlbumsExpanded;
+        const visAlbums = showAllAl ? cat.albums : cat.albums.slice(0, 12);
+        html += `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <div>
+                <h2 class="shelf-title">专辑与单曲</h2>
+                <div class="artist-sec-sub">点击任意专辑即可查看整张专辑全部曲目</div>
+              </div>
+              <div class="shelf-actions">
+                <button type="button" class="shelf-more-btn" onclick="setArtistSubTab('albums')">全部 (${cat.albums.length}${!cat.albumsExhausted ? '+' : ''}) →</button>
+              </div>
+            </div>
+            <div class="shelf-track expanded-grid">
+              ${visAlbums.map((al, i) => renderSpotifyCard(al, i < 8, false)).join('')}
+            </div>
+            ${(!showAllAl && (cat.albums.length > 12 || !cat.albumsExhausted)) ? `
+              <div class="load-more-bar">
+                <button type="button" class="load-more-btn" onclick="expandArtistOverviewAlbums()">
+                  展开全部专辑与单曲（共 ${cat.albums.length}${!cat.albumsExhausted ? '+' : ''} 张） ▾
+                </button>
+              </div>` : ''}
+          </div>`;
+      }
+
+      if (cat.playlists.length) {
+        const showAllPl = artistViewState.overviewPlaylistsExpanded;
+        const visPlaylists = showAllPl ? cat.playlists : cat.playlists.slice(0, 8);
+        html += `
+          <div class="artist-sec">
+            <div class="shelf-header">
+              <div>
+                <h2 class="shelf-title">相关精选歌单</h2>
+                <div class="artist-sec-sub">官方作品全纪录与歌迷精选合集</div>
+              </div>
+              ${cat.playlists.length > 8 ? `<div class="shelf-actions"><button type="button" class="shelf-more-btn" onclick="setArtistSubTab('playlists')">全部 (${cat.playlists.length}${!cat.playlistsExhausted ? '+' : ''}) →</button></div>` : ''}
+            </div>
+            <div class="shelf-track expanded-grid">
+              ${visPlaylists.map((pl, i) => renderSpotifyCard(pl, i < 6, false)).join('')}
+            </div>
+          </div>`;
+      }
+
+      wrap.innerHTML = html || '<div class="empty-state">此艺人暂无可显示的曲目或专辑，可直接点击上方绿色按钮尝试播放</div>';
+      syncQueuedTrackRowsDOM();
+    }
+
+    function setArtistSubTab(tab) {
+      if (!state.activeContext || !state.activeContext.startsWith('spotify:artist:')) return;
+      artistViewState.subTab = tab;
+      if (state.activeContextMeta) {
+        state.activeContextMeta.artistSubTab = tab;
+      }
+      const cat = _getCachedArtistCatalog(state.activeContext);
+      if (cat) {
+        _renderArtistCatalogDOM(cat);
+        _applyStageScrollTop(0);
+      }
+      PartyHistory.replace();
+    }
+
+    async function expandArtistOverviewTracks() {
+      if (!state.activeContext || !state.activeContext.startsWith('spotify:artist:')) return;
+      const cat = _getCachedArtistCatalog(state.activeContext);
+      if (!cat) return;
+      const scEl = document.getElementById('stage-scroll');
+      const prevTop = scEl ? scEl.scrollTop : 0;
+      artistViewState.overviewTrackLimit = (artistViewState.overviewTrackLimit || 20) + 30;
+      if (state.activeContextMeta) {
+        state.activeContextMeta.artistOverviewLimit = artistViewState.overviewTrackLimit;
+      }
+      if (!cat.tracksExhausted && artistViewState.overviewTrackLimit >= cat.tracks.length - 10) {
+        const btn = document.getElementById('artist-expand-tracks-btn');
+        if (btn) btn.textContent = '正在加载更多歌曲...';
+        await loadMoreArtistTracks(true);
+      }
+      _renderArtistCatalogDOM(cat);
+      _applyStageScrollTop(prevTop);
+      PartyHistory.replace();
+    }
+
+    function expandArtistOverviewAlbums() {
+      if (!state.activeContext || !state.activeContext.startsWith('spotify:artist:')) return;
+      const cat = _getCachedArtistCatalog(state.activeContext);
+      if (!cat) return;
+      const scEl = document.getElementById('stage-scroll');
+      const prevTop = scEl ? scEl.scrollTop : 0;
+      artistViewState.overviewAlbumsExpanded = true;
+      _renderArtistCatalogDOM(cat);
+      _applyStageScrollTop(prevTop);
+      PartyHistory.replace();
+    }
+
+    async function loadMoreArtistTracks(silentDOM = false) {
+      const uri = state.activeContext;
+      if (!uri || !uri.startsWith('spotify:artist:')) return;
+      const cat = _getCachedArtistCatalog(uri);
+      if (!cat || cat.tracksExhausted || cat.loadingMoreTracks || !cat.trackSearchQuery) return;
+      cat.loadingMoreTracks = true;
+      const foot = !silentDOM ? document.getElementById('artist-inf-foot') : null;
+      if (foot) foot.innerHTML = '<div class="infinite-status-foot">正在加载更多歌曲...</div>';
+
+      try {
+        // Fetch up to 2 pages if deduplication filters out already-shown hits
+        let totalAdded = 0;
+        let rounds = 0;
+        const startLen = cat.tracks.length;
+        while (!cat.tracksExhausted && totalAdded < 15 && rounds < 2) {
+          rounds++;
+          const res = await api(
+            `/api/ls/search/tracks?q=${encodeURIComponent(cat.trackSearchQuery)}&limit=50&offset=${cat.trackOffset}`
+          );
+          if (state.activeContext !== uri) return;
+          const items = (res && Array.isArray(res.items)) ? res.items : [];
+          if (res && typeof res.total === 'number') cat.trackTotal = res.total;
+          totalAdded += _appendUniqueArtistTracks(cat, items, cat.aliases.size > 0);
+          cat.trackOffset += items.length;
+          if (items.length < 50 || cat.trackOffset >= cat.trackTotal || cat.trackOffset >= 300) {
+            cat.tracksExhausted = true;
+          }
+        }
+
+        _renderArtistSubTabsDOM(cat);
+        if (!silentDOM && artistViewState.subTab === 'tracks') {
+          const listEl = document.getElementById('artist-tracks-list');
+          const curUri = state.status?.track?.uri;
+          if (listEl && cat.tracks.length > startLen) {
+            const appended = cat.tracks.slice(startLen);
+            const html = appended.map((t, i) =>
+              renderSpotifyTrackRow(t, startLen + 1 + i, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)
+            ).join('');
+            listEl.insertAdjacentHTML('beforeend', html);
+            syncQueuedTrackRowsDOM();
+          }
+          const footNow = document.getElementById('artist-inf-foot');
+          if (footNow) {
+            footNow.outerHTML = cat.tracksExhausted
+              ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.tracks.length} 首歌曲</div>`
+              : `<div id="artist-inf-foot" class="load-more-bar">
+                   <button type="button" class="load-more-btn" onclick="loadMoreArtistTracks()">加载更多歌曲（已显示 ${cat.tracks.length} 首） ▾</button>
+                 </div>`;
+          }
+        }
+      } catch (_) {
+        if (foot) {
+          foot.innerHTML = `<button type="button" class="load-more-btn" onclick="loadMoreArtistTracks()">重试加载更多歌曲</button>`;
+        }
+      } finally {
+        cat.loadingMoreTracks = false;
+      }
+    }
+
+    async function loadMoreArtistAlbums() {
+      const uri = state.activeContext;
+      if (!uri || !uri.startsWith('spotify:artist:')) return;
+      const cat = _getCachedArtistCatalog(uri);
+      if (!cat || cat.albumsExhausted || cat.loadingMoreAlbums || !cat.albumSearchQuery) return;
+      cat.loadingMoreAlbums = true;
+      const foot = document.getElementById('artist-inf-foot');
+      if (foot) foot.innerHTML = '<div class="infinite-status-foot">正在加载更多专辑...</div>';
+      try {
+        const startLen = cat.albums.length;
+        const res = await api(
+          `/api/ls/search/albums?q=${encodeURIComponent(cat.albumSearchQuery)}&limit=50&offset=${cat.albumOffset}`
+        );
+        if (state.activeContext !== uri) return;
+        const items = (res && Array.isArray(res.items)) ? res.items : [];
+        if (res && typeof res.total === 'number') cat.albumTotal = res.total;
+        _appendUniqueArtistAlbums(cat, items, cat.aliases.size > 0);
+        cat.albumOffset += items.length;
+        if (items.length < 50 || cat.albumOffset >= cat.albumTotal || cat.albumOffset >= 200) {
+          cat.albumsExhausted = true;
+        }
+        _renderArtistSubTabsDOM(cat);
+        const gridEl = document.getElementById('artist-albums-grid');
+        if (gridEl && cat.albums.length > startLen) {
+          const appended = cat.albums.slice(startLen);
+          gridEl.insertAdjacentHTML('beforeend', appended.map((al) => renderSpotifyCard(al, false, false)).join(''));
+        }
+        const footNow = document.getElementById('artist-inf-foot');
+        if (footNow) {
+          footNow.outerHTML = cat.albumsExhausted
+            ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.albums.length} 张专辑与单曲</div>`
+            : `<div id="artist-inf-foot" class="load-more-bar">
+                 <button type="button" class="load-more-btn" onclick="loadMoreArtistAlbums()">加载更多专辑与单曲 ▾</button>
+               </div>`;
+        }
+      } catch (_) {
+        if (foot) foot.innerHTML = `<button type="button" class="load-more-btn" onclick="loadMoreArtistAlbums()">重试加载更多</button>`;
+      } finally {
+        cat.loadingMoreAlbums = false;
+      }
+    }
+
+    async function loadMoreArtistPlaylists() {
+      const uri = state.activeContext;
+      if (!uri || !uri.startsWith('spotify:artist:')) return;
+      const cat = _getCachedArtistCatalog(uri);
+      if (!cat || cat.playlistsExhausted || cat.loadingMorePlaylists || !cat.playlistSearchQuery) return;
+      cat.loadingMorePlaylists = true;
+      const foot = document.getElementById('artist-inf-foot');
+      if (foot) foot.innerHTML = '<div class="infinite-status-foot">正在加载更多歌单...</div>';
+      try {
+        const startLen = cat.playlists.length;
+        const res = await api(
+          `/api/ls/search/playlists?q=${encodeURIComponent(cat.playlistSearchQuery)}&limit=30&offset=${cat.playlistOffset}`
+        );
+        if (state.activeContext !== uri) return;
+        const items = (res && Array.isArray(res.items)) ? res.items : [];
+        if (res && typeof res.total === 'number') cat.playlistTotal = res.total;
+        _appendUniqueArtistPlaylists(cat, items);
+        cat.playlistOffset += items.length;
+        if (items.length < 30 || cat.playlistOffset >= cat.playlistTotal || cat.playlistOffset >= 150) {
+          cat.playlistsExhausted = true;
+        }
+        _renderArtistSubTabsDOM(cat);
+        const gridEl = document.getElementById('artist-playlists-grid');
+        if (gridEl && cat.playlists.length > startLen) {
+          const appended = cat.playlists.slice(startLen);
+          gridEl.insertAdjacentHTML('beforeend', appended.map((pl) => renderSpotifyCard(pl, false, false)).join(''));
+        }
+        const footNow = document.getElementById('artist-inf-foot');
+        if (footNow) {
+          footNow.outerHTML = cat.playlistsExhausted
+            ? `<div id="artist-inf-foot" class="infinite-status-foot">已展示全部 ${cat.playlists.length} 个精选歌单</div>`
+            : `<div id="artist-inf-foot" class="load-more-bar">
+                 <button type="button" class="load-more-btn" onclick="loadMoreArtistPlaylists()">加载更多精选歌单 ▾</button>
+               </div>`;
+        }
+      } catch (_) {
+        if (foot) foot.innerHTML = `<button type="button" class="load-more-btn" onclick="loadMoreArtistPlaylists()">重试加载更多</button>`;
+      } finally {
+        cat.loadingMorePlaylists = false;
+      }
+    }
+
+    function maybeAutoLoadMoreArtistItems() {
+      if (artistViewState.subTab === 'tracks') {
+        loadMoreArtistTracks(false);
+      } else if (artistViewState.subTab === 'albums') {
+        loadMoreArtistAlbums();
+      } else if (artistViewState.subTab === 'playlists') {
+        loadMoreArtistPlaylists();
       }
     }
 
@@ -4535,18 +5314,40 @@
 
     async function openContext(uri, name, subtitle, img, color = '', opts) {
       const options = opts || {};
+      const isArtist = typeof uri === 'string' && uri.includes(':artist:');
       const alreadyRenderedSameCtx = (
         options.fromHistory &&
         state.activeContext === uri &&
-        Boolean(document.querySelector('#ctx-tracks-wrap .track-list'))
+        Boolean(document.querySelector('#ctx-tracks-wrap .track-list, #ctx-tracks-wrap .artist-sec'))
       );
 
       if (!options.fromHistory) {
         PartyHistory.saveScroll();
       }
 
+      if (isArtist) {
+        if (artistViewState.uri !== uri || !options.fromHistory) {
+          artistViewState.uri = uri;
+          artistViewState.subTab = (options.fromHistory && options.artistSubTab) ? options.artistSubTab : 'overview';
+          artistViewState.overviewTrackLimit = (options.fromHistory && options.artistOverviewLimit) ? options.artistOverviewLimit : 20;
+          artistViewState.overviewAlbumsExpanded = false;
+          artistViewState.overviewPlaylistsExpanded = false;
+        } else if (options.fromHistory) {
+          if (options.artistSubTab) artistViewState.subTab = options.artistSubTab;
+          if (options.artistOverviewLimit) artistViewState.overviewTrackLimit = options.artistOverviewLimit;
+        }
+      }
+
       state.activeContext = uri;
-      state.activeContextMeta = { uri, name, subtitle, img, color };
+      state.activeContextMeta = {
+        uri,
+        name,
+        subtitle,
+        img,
+        color,
+        artistSubTab: isArtist ? artistViewState.subTab : undefined,
+        artistOverviewLimit: isArtist ? artistViewState.overviewTrackLimit : undefined,
+      };
       if (color) setStageTint(color);
       showStageView('context', { preserveScroll: alreadyRenderedSameCtx });
       if (window.innerWidth <= 860) {
@@ -4572,10 +5373,10 @@
         return;
       }
 
-      const typeLabel = uri.includes(':album:') ? '专辑' : uri.includes(':artist:') ? '艺人' : '歌单';
+      const typeLabel = uri.includes(':album:') ? '专辑' : isArtist ? '艺人' : '歌单';
       document.getElementById('ctx-hero-box').innerHTML = `
         <div class="ctx-hero">
-          <img class="ctx-hero-cover" src="${esc(img || FALLBACK_COVER)}" onerror="onCoverErr(this)" alt="" />
+          <img class="ctx-hero-cover ${isArtist ? 'is-artist' : ''}" src="${esc(img || FALLBACK_COVER)}" onerror="onCoverErr(this)" alt="" />
           <div class="ctx-hero-info">
             <div class="ctx-hero-type">${typeLabel}</div>
             <h1 class="ctx-hero-title">${esc(name)}</h1>
@@ -4587,7 +5388,45 @@
             <svg width="22" height="22" viewBox="0 0 16 16" fill="currentColor">${PLAY_PATH}</svg>
           </button>
           <button class="top-pill" onclick="shufflePlayContext(${jsAttr(uri)})">🔀 随机播放</button>
-        </div>`;
+        </div>
+        ${isArtist ? '<div id="artist-subtabs-box"></div>' : ''}`;
+
+      if (isArtist) {
+        const cachedCat = _getCachedArtistCatalog(uri);
+        if (cachedCat) {
+          _renderArtistCatalogDOM(cachedCat);
+          if (typeof options.restoreScrollTop === 'number') {
+            _applyStageScrollTop(options.restoreScrollTop);
+            requestAnimationFrame(() => {
+              if (state.activeContext === uri && state.stageView === 'context') {
+                _applyStageScrollTop(options.restoreScrollTop);
+              }
+            });
+          }
+          return;
+        }
+
+        document.getElementById('ctx-tracks-wrap').innerHTML = '<div class="empty-state">正在加载艺人热门歌曲、完整代表作与全部专辑...</div>';
+        try {
+          const cat = await fetchArtistFullCatalog(uri, name);
+          if (state.activeContext !== uri) return;
+          _renderArtistCatalogDOM(cat);
+          if (typeof options.restoreScrollTop === 'number' && state.stageView === 'context') {
+            _applyStageScrollTop(options.restoreScrollTop);
+            requestAnimationFrame(() => {
+              if (state.activeContext === uri && state.stageView === 'context') {
+                _applyStageScrollTop(options.restoreScrollTop);
+              }
+            });
+          }
+        } catch (e) {
+          if (state.activeContext === uri) {
+            document.getElementById('ctx-tracks-wrap').innerHTML =
+              `<div class="empty-state">加载艺人主页失败（${esc(e.message)}），你仍可直接点击上方绿色播放按钮播放</div>`;
+          }
+        }
+        return;
+      }
 
       const cachedTracks = _getCachedContextTracks(uri);
       if (cachedTracks) {
@@ -4778,39 +5617,179 @@
       if (document.getElementById('global-search-input').value.trim()) doSearch();
     }
 
+    const searchPagingState = {
+      q: '',
+      tab: 'all',
+      items: [],
+      seenUris: new Set(),
+      offset: 0,
+      total: 0,
+      loadingMore: false,
+      exhausted: true,
+    };
+
+    function _mapSearchCardItem(tab, it) {
+      return {
+        uri: it.uri,
+        name: it.name,
+        subtitle: tab === 'playlists'
+          ? formatPlaylistSub(it.owner_username, it.length)
+          : tab === 'albums'
+            ? `${it.year ? it.year + ' · ' : ''}${(it.artist_names || []).join('、')}`
+            : '艺人',
+        image_url: it.image_url,
+        is_round: tab === 'artists',
+      };
+    }
+
+    function _buildSearchPagingFooterHTML() {
+      if (searchPagingState.tab === 'all' || !searchPagingState.items.length) return '';
+      if (searchPagingState.exhausted) {
+        return `<div id="srch-inf-foot" class="infinite-status-foot">已展示全部 ${searchPagingState.items.length} 条结果</div>`;
+      }
+      return `<div id="srch-inf-foot" class="load-more-bar">
+        <button type="button" class="load-more-btn" onclick="loadMoreSearchResults()">加载更多（已显示 ${searchPagingState.items.length} 条） ▾</button>
+      </div>`;
+    }
+
+    function _seedSearchPagingState(tab, q, data) {
+      searchPagingState.q = q;
+      searchPagingState.tab = tab;
+      searchPagingState.loadingMore = false;
+      searchPagingState.items = [];
+      searchPagingState.seenUris = new Set();
+      if (tab === 'all') {
+        searchPagingState.offset = 0;
+        searchPagingState.total = 0;
+        searchPagingState.exhausted = true;
+        return;
+      }
+      const rawItems = Array.isArray(data?.items) ? data.items : [];
+      for (const it of rawItems) {
+        if (it && it.uri && !searchPagingState.seenUris.has(it.uri)) {
+          searchPagingState.seenUris.add(it.uri);
+          searchPagingState.items.push(it);
+        }
+      }
+      searchPagingState.offset = rawItems.length;
+      searchPagingState.total = Number(data?.total || rawItems.length);
+      const pageSize = Number(data?.limit || 40);
+      searchPagingState.exhausted = (
+        rawItems.length < pageSize ||
+        searchPagingState.offset >= searchPagingState.total ||
+        searchPagingState.offset >= 280
+      );
+    }
+
     function _renderSearchResultsDOM(tab, data, curUri) {
       const box = document.getElementById('search-results-box');
       box.style.opacity = '1';
+      const curQ = document.getElementById('global-search-input')?.value.trim() || '';
+      _seedSearchPagingState(tab, curQ, data);
+
       if (tab === 'all') {
         let html = '';
         const tracks = data.tracks?.items || [];
+        const totalTracks = Number(data.tracks?.total || tracks.length);
         if (tracks.length) {
-          html += `<div class="shelf"><div class="shelf-header"><h2 class="shelf-title">歌曲</h2></div>
+          html += `<div class="shelf"><div class="shelf-header"><h2 class="shelf-title">歌曲</h2>
+            <div class="shelf-actions"><button type="button" class="shelf-more-btn" onclick="setSearchTab('tracks')">查看全部${totalTracks > tracks.length ? ` (${totalTracks})` : ''} →</button></div></div>
             <div class="track-list">${tracks.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)).join('')}</div></div>`;
         }
         const artists = (data.artists?.items || []).map(a => ({ uri: a.uri, name: a.name, subtitle: '艺人', image_url: a.image_url, is_round: true }));
-        if (artists.length) html += renderHomeShelf({ title: '艺人', items: artists }, 'srch-ar');
-        const albums = (data.albums?.items || []).map(a => ({ uri: a.uri, name: a.name, subtitle: (a.artist_names || []).join('、'), image_url: a.image_url }));
-        if (albums.length) html += renderHomeShelf({ title: '专辑', items: albums }, 'srch-al');
+        if (artists.length) {
+          html += renderHomeShelf({ title: '艺人', items: artists }, 'srch-ar', `<button type="button" class="shelf-more-btn" onclick="setSearchTab('artists')">全部艺人 →</button>`);
+        }
+        const albums = (data.albums?.items || []).map(a => ({ uri: a.uri, name: a.name, subtitle: `${a.year ? a.year + ' · ' : ''}${(a.artist_names || []).join('、')}`, image_url: a.image_url }));
+        if (albums.length) {
+          html += renderHomeShelf({ title: '专辑', items: albums }, 'srch-al', `<button type="button" class="shelf-more-btn" onclick="setSearchTab('albums')">全部专辑 →</button>`);
+        }
         const playlists = (data.playlists?.items || []).map(p => ({ uri: p.uri, name: p.name, subtitle: formatPlaylistSub(p.owner_username, p.length), image_url: p.image_url }));
-        if (playlists.length) html += renderHomeShelf({ title: '歌单', items: playlists }, 'srch-pl');
+        if (playlists.length) {
+          html += renderHomeShelf({ title: '歌单', items: playlists }, 'srch-pl', `<button type="button" class="shelf-more-btn" onclick="setSearchTab('playlists')">全部歌单 →</button>`);
+        }
         box.innerHTML = html || '<div class="empty-state">没有找到匹配的结果</div>';
       } else if (tab === 'tracks') {
-        const items = data?.items || [];
+        const items = searchPagingState.items;
         box.innerHTML = items.length
-          ? `<div class="track-list">${items.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)).join('')}</div>`
+          ? `<div id="srch-paged-list" class="track-list">${items.map((t, i) => renderSpotifyTrackRow(t, i + 1, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)).join('')}</div>${_buildSearchPagingFooterHTML()}`
           : '<div class="empty-state">未找到匹配歌曲</div>';
       } else {
-        const items = (data?.items || []).map(it => ({
-          uri: it.uri,
-          name: it.name,
-          subtitle: tab === 'playlists' ? formatPlaylistSub(it.owner_username, it.length) : tab === 'albums' ? (it.artist_names || []).join('、') : '艺人',
-          image_url: it.image_url,
-          is_round: tab === 'artists',
-        }));
+        const items = searchPagingState.items.map((it) => _mapSearchCardItem(tab, it));
         box.innerHTML = items.length
-          ? `<div class="shelf-track expanded-grid">${items.map((it, i) => renderSpotifyCard(it, i < 12, false)).join('')}</div>`
+          ? `<div id="srch-paged-list" class="shelf-track expanded-grid">${items.map((it, i) => renderSpotifyCard(it, i < 12, false)).join('')}</div>${_buildSearchPagingFooterHTML()}`
           : '<div class="empty-state">未找到匹配结果</div>';
+      }
+      syncQueuedTrackRowsDOM();
+    }
+
+    async function loadMoreSearchResults() {
+      if (state.stageView !== 'search' || state.searchTab === 'all') return;
+      const q = document.getElementById('global-search-input')?.value.trim() || '';
+      if (!q || q !== searchPagingState.q || state.searchTab !== searchPagingState.tab) return;
+      if (searchPagingState.exhausted || searchPagingState.loadingMore) return;
+
+      searchPagingState.loadingMore = true;
+      const tab = searchPagingState.tab;
+      const reqSeq = activeSearchSeq;
+      const foot = document.getElementById('srch-inf-foot');
+      if (foot) foot.innerHTML = '<div class="infinite-status-foot">正在加载更多结果...</div>';
+
+      try {
+        const lim = 40;
+        const res = await api(`/api/ls/search/${tab}?q=${encodeURIComponent(q)}&limit=${lim}&offset=${searchPagingState.offset}`);
+        if (reqSeq !== activeSearchSeq || state.stageView !== 'search' || state.searchTab !== tab) return;
+        const rawItems = Array.isArray(res?.items) ? res.items : [];
+        if (typeof res?.total === 'number') searchPagingState.total = res.total;
+        const startLen = searchPagingState.items.length;
+        const newItems = [];
+        for (const it of rawItems) {
+          if (it && it.uri && !searchPagingState.seenUris.has(it.uri)) {
+            searchPagingState.seenUris.add(it.uri);
+            searchPagingState.items.push(it);
+            newItems.push(it);
+          }
+        }
+        searchPagingState.offset += rawItems.length;
+        if (rawItems.length < lim || searchPagingState.offset >= searchPagingState.total || searchPagingState.offset >= 280) {
+          searchPagingState.exhausted = true;
+        }
+
+        const listEl = document.getElementById('srch-paged-list');
+        if (listEl && newItems.length > 0) {
+          const curUri = state.status?.track?.uri;
+          if (tab === 'tracks') {
+            const html = newItems.map((t, i) =>
+              renderSpotifyTrackRow(t, startLen + 1 + i, t.uri === curUri, `addToQueue(${jsAttr(t.uri)}, ${jsAttr(t.name)}, event)`)
+            ).join('');
+            listEl.insertAdjacentHTML('beforeend', html);
+            syncQueuedTrackRowsDOM();
+          } else {
+            const html = newItems.map((it) => renderSpotifyCard(_mapSearchCardItem(tab, it), false, false)).join('');
+            listEl.insertAdjacentHTML('beforeend', html);
+          }
+        }
+
+        // Update cached snapshot so back-navigation preserves already-scrolled pages!
+        const cKey = `${tab}|${q.toLowerCase()}`;
+        _putClientSearchCache(cKey, {
+          total: searchPagingState.total,
+          offset: 0,
+          limit: searchPagingState.offset,
+          items: searchPagingState.items.slice(),
+        });
+
+        const footNow = document.getElementById('srch-inf-foot');
+        if (footNow) {
+          footNow.outerHTML = _buildSearchPagingFooterHTML();
+        }
+      } catch (_) {
+        const footErr = document.getElementById('srch-inf-foot');
+        if (footErr) {
+          footErr.innerHTML = `<button type="button" class="load-more-btn" onclick="loadMoreSearchResults()">重试加载更多</button>`;
+        }
+      } finally {
+        searchPagingState.loadingMore = false;
       }
     }
 
@@ -4844,7 +5823,7 @@
       }
 
       try {
-        const lim = tab === 'all' ? 8 : (tab === 'tracks' ? 35 : 30);
+        const lim = tab === 'all' ? 8 : 40;
         const res = await api(`/api/ls/search/${tab}?q=${encodeURIComponent(q)}&limit=${lim}`, { signal: ctrl.signal });
         if (seq !== activeSearchSeq) return;
         _putClientSearchCache(cKey, res);
@@ -7574,7 +8553,12 @@
               s.ctx.subtitle || '',
               s.ctx.img || '',
               s.ctx.color || '',
-              { fromHistory: true, restoreScrollTop: targetScrollTop }
+              {
+                fromHistory: true,
+                restoreScrollTop: targetScrollTop,
+                artistSubTab: s.ctx.artistSubTab || 'overview',
+                artistOverviewLimit: s.ctx.artistOverviewLimit || 20,
+              }
             );
           } else {
             state.activeContext = null;
