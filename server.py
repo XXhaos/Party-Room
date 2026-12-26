@@ -230,16 +230,25 @@ def _mdns_query_ipv4(hostname: str, bind_ip: str, timeout: float = 1.2) -> str |
     return None
 
 
-async def resolve_jbl_ip(configured_ip: str, lan_ip: str) -> str:
-    """Verify configured JBL IP first; fall back to mDNS lookup if speaker IP ever changed."""
-    ok = await asyncio.to_thread(is_tcp_reachable, configured_ip, DEFAULT_JBL_PORT, 0.5, lan_ip)
+async def resolve_jbl_ip_status(configured_ip: str, lan_ip: str) -> tuple[str, bool, int | None]:
+    """Verify configured JBL IP first; fall back to mDNS lookup if speaker IP ever changed.
+    Returns (ip, reachable, latency_ms)."""
+    t0 = time.monotonic()
+    ok = await asyncio.to_thread(is_tcp_reachable, configured_ip, DEFAULT_JBL_PORT, 0.65, lan_ip)
     if ok:
-        return configured_ip
+        return configured_ip, True, max(1, int((time.monotonic() - t0) * 1000))
     found = await asyncio.to_thread(_mdns_query_ipv4, DEFAULT_JBL_MDNS_HOST, lan_ip, 1.2)
-    if found and await asyncio.to_thread(is_tcp_reachable, found, DEFAULT_JBL_PORT, 0.5, lan_ip):
-        log.info("Resolved JBL speaker via mDNS at %s", found)
-        return found
-    return configured_ip
+    if found:
+        t1 = time.monotonic()
+        if await asyncio.to_thread(is_tcp_reachable, found, DEFAULT_JBL_PORT, 0.65, lan_ip):
+            log.info("Resolved JBL speaker via mDNS at %s", found)
+            return found, True, max(1, int((time.monotonic() - t1) * 1000))
+    return configured_ip, False, None
+
+
+async def resolve_jbl_ip(configured_ip: str, lan_ip: str) -> str:
+    ip, _, _ = await resolve_jbl_ip_status(configured_ip, lan_ip)
+    return ip
 
 
 class NetworkManager:
@@ -640,11 +649,15 @@ class AirPlayBridge:
         self.flushed_ev = asyncio.Event()
 
         self._op_lock = asyncio.Lock()
+        self._probe_lock = asyncio.Lock()
         self._start_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._reader_tasks: list[asyncio.Task[None]] = []
         self.jbl_ip: str = DEFAULT_JBL_IP
+        self.speaker_online: bool | None = None
+        self.speaker_ms: int | None = None
         self.last_error: str | None = None
+        self._next_connect_retry_mono: float = 0.0
 
     def setup_fifos(self) -> None:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -781,7 +794,7 @@ class AirPlayBridge:
             if drop > 0:
                 del self._prebuffer[:drop]
 
-        if self.state == "DISCONNECTED":
+        if self.state == "DISCONNECTED" and time.monotonic() >= self._next_connect_retry_mono:
             self._schedule_anchor_start()
 
     def _write_pcm_safe(self, data: bytes) -> bool:
@@ -824,11 +837,81 @@ class AirPlayBridge:
 
         self._idle_task = asyncio.create_task(_wait_idle())
 
-    def _schedule_anchor_start(self) -> None:
+    def _schedule_anchor_start(self, *, force: bool = False) -> None:
+        if force:
+            self._next_connect_retry_mono = 0.0
+        elif time.monotonic() < self._next_connect_retry_mono:
+            return
         if self._start_task and not self._start_task.done():
             return
         gen = self._generation
         self._start_task = asyncio.create_task(self._ensure_started(gen))
+
+    async def probe_speaker_health(
+        self,
+        *,
+        broadcast: bool = True,
+        auto_resume_if_wanted: bool = True,
+        force: bool = False,
+    ) -> bool:
+        """Probe JBL AirPlay TCP reachability (+ mDNS fallback) so offline errors self-heal automatically after Wi-Fi recovery."""
+        async with self._probe_lock:
+            if (
+                not force
+                and self.state in ("STREAMING", "STANDBY", "READY", "FLUSHING")
+                and self.proc is not None
+                and self.proc.returncode is None
+            ):
+                changed = (self.speaker_online is not True) or (self.last_error is not None)
+                self.speaker_online = True
+                self.last_error = None
+                if changed and broadcast:
+                    await self.orch.broadcast_bridge_state()
+                return True
+
+            if self.state == "CONNECTING" and not force:
+                return bool(self.speaker_online)
+
+            cfg_jbl_ip = self.orch.net.config.get("jbl_ip", DEFAULT_JBL_IP)
+            lan_ip, _ = get_lan_ip_and_iface(cfg_jbl_ip)
+            resolved_ip, reachable, ms = await resolve_jbl_ip_status(cfg_jbl_ip, lan_ip)
+            self.jbl_ip = resolved_ip
+
+            prev_online = self.speaker_online
+            prev_err = self.last_error
+
+            if reachable:
+                self.speaker_online = True
+                self.speaker_ms = ms
+                self.last_error = None
+                self._next_connect_retry_mono = 0.0
+                changed = (prev_online is not True) or (prev_err is not None)
+                if changed:
+                    log.info(
+                        "JBL Authentics 200 (%s:%d) is online (%sms); cleared stale offline state",
+                        resolved_ip,
+                        DEFAULT_JBL_PORT,
+                        ms if ms is not None else "?",
+                    )
+                should_resume = auto_resume_if_wanted and (
+                    self.want_playing
+                    or (self.orch.soloist.is_active and self.orch.soloist.playback_status == "playing")
+                )
+                if should_resume and self.state == "DISCONNECTED":
+                    self.want_playing = True
+                    self._schedule_anchor_start(force=True)
+                if changed and broadcast:
+                    await self.orch.broadcast_bridge_state()
+                return True
+
+            self.speaker_online = False
+            self.speaker_ms = None
+            offline_msg = f"音响离线 ({resolved_ip})，等待 Wi-Fi 恢复自动重连"
+            if not self.last_error or "超时" in self.last_error or "离线" in self.last_error or "失败" in self.last_error:
+                self.last_error = offline_msg
+            if broadcast and (prev_online is not False or prev_err != self.last_error):
+                await self.orch.broadcast_bridge_state()
+            return False
 
     async def _spawn_cliairplay(self) -> bool:
         await self._cleanup_proc()
@@ -843,8 +926,19 @@ class AirPlayBridge:
 
         cfg_jbl_ip = self.orch.net.config.get("jbl_ip", DEFAULT_JBL_IP)
         lan_ip, _ = get_lan_ip_and_iface(cfg_jbl_ip)
-        self.jbl_ip = await resolve_jbl_ip(cfg_jbl_ip, lan_ip)
+        self.jbl_ip, reachable, ms = await resolve_jbl_ip_status(cfg_jbl_ip, lan_ip)
+        if not reachable:
+            self.speaker_online = False
+            self.speaker_ms = None
+            self.state = "DISCONNECTED"
+            self.last_error = f"音响离线 ({self.jbl_ip})，等待 Wi-Fi 恢复自动重连"
+            self._next_connect_retry_mono = time.monotonic() + 4.0
+            log.warning("%s", self.last_error)
+            await self.orch.broadcast_bridge_state()
+            return False
 
+        self.speaker_online = True
+        self.speaker_ms = ms
         self.connected_ev.clear()
         self.clock_ready_ev.clear()
         self.audio_ready_ev.clear()
@@ -880,11 +974,29 @@ class AirPlayBridge:
             asyncio.create_task(self._watch_exit(self.proc)),
         ]
 
+        conn_wait = asyncio.create_task(self.connected_ev.wait())
+        exit_wait = asyncio.create_task(self.proc.wait())
         try:
-            await asyncio.wait_for(self.connected_ev.wait(), timeout=5.0)
-        except (TimeoutError, asyncio.TimeoutError):
-            self.last_error = f"连接音响 AirPlay 超时 ({self.jbl_ip})"
-            log.error(self.last_error)
+            done, pending = await asyncio.wait(
+                {conn_wait, exit_wait},
+                timeout=5.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if not self.connected_ev.is_set():
+                if exit_wait in done:
+                    self.last_error = f"连接音响 AirPlay 失败 ({self.jbl_ip})，将自动重连"
+                else:
+                    self.last_error = f"连接音响 AirPlay 超时 ({self.jbl_ip})，将自动重连"
+                self._next_connect_retry_mono = time.monotonic() + 3.5
+                log.error(self.last_error)
+                await self._cleanup_proc()
+                await self.orch.broadcast_bridge_state()
+                return False
+        except Exception:
+            conn_wait.cancel()
+            exit_wait.cancel()
             await self._cleanup_proc()
             return False
 
@@ -892,6 +1004,9 @@ class AirPlayBridge:
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self.clock_ready_ev.wait(), timeout=2.2)
 
+        self.speaker_online = True
+        self.last_error = None
+        self._next_connect_retry_mono = 0.0
         self.state = "READY"
         await self.orch.broadcast_bridge_state()
         return True
@@ -929,10 +1044,13 @@ class AirPlayBridge:
     async def _watch_exit(self, proc: asyncio.subprocess.Process) -> None:
         rc = await proc.wait()
         if self.proc is proc:
+            was_connecting = self.state == "CONNECTING"
             log.info("cliairplay exited with code %s", rc)
             self.state = "DISCONNECTED"
             self.proc = None
             await self.orch.broadcast_bridge_state()
+            if not was_connecting and rc != 0:
+                asyncio.create_task(self.probe_speaker_health(broadcast=True, auto_resume_if_wanted=True))
 
     async def _cleanup_proc(self) -> None:
         proc = self.proc
@@ -1024,7 +1142,7 @@ class AirPlayBridge:
         self.is_buffering = True
         self.want_playing = True
         self._trim_silence_until = time.monotonic() + 2.5
-        if self.state == "DISCONNECTED":
+        if self.state == "DISCONNECTED" and time.monotonic() >= self._next_connect_retry_mono:
             self._schedule_anchor_start()
 
     async def on_track_transition_or_seek(self, *, buffering: bool = False) -> None:
@@ -1045,7 +1163,7 @@ class AirPlayBridge:
                 return
             if self.proc is None or self.proc.returncode is not None:
                 # Cold connect path
-                self._schedule_anchor_start()
+                self._schedule_anchor_start(force=True)
                 return
 
             # Warm flush path: hold incoming new PCM in _prebuffer until cliairplay confirms [STATUS] flushed
@@ -1075,7 +1193,7 @@ class AirPlayBridge:
         self.want_playing = True
         self._trim_silence_until = max(self._trim_silence_until, time.monotonic() + 0.35)
         if self.state != "STREAMING":
-            self._schedule_anchor_start()
+            self._schedule_anchor_start(force=True)
 
     async def on_paused_or_stopped(self) -> None:
         self._generation += 1
@@ -1963,6 +2081,7 @@ class Orchestrator:
             asyncio.create_task(self._supervise_librespot()),
             asyncio.create_task(self._poll_auth_and_status()),
             asyncio.create_task(self._watch_network_health()),
+            asyncio.create_task(self._watch_speaker_health()),
         ]
 
     async def _prewarm_catalog_auth(self) -> None:
@@ -2137,6 +2256,18 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 await self.probe_and_update_net_health(broadcast=True)
             await asyncio.sleep(20.0)
+
+    async def _watch_speaker_health(self) -> None:
+        """Continuous JBL speaker reachability watcher: self-heals status & resumes AirPlay automatically after Wi-Fi recovery."""
+        await asyncio.sleep(0.25)
+        while not self.shutting_down:
+            with contextlib.suppress(Exception):
+                await self.bridge.probe_speaker_health(broadcast=True, auto_resume_if_wanted=True)
+            # Fast 4s recovery polling while offline/errored; gentle 15s heartbeat while healthy
+            if self.bridge.speaker_online is False or self.bridge.last_error is not None:
+                await asyncio.sleep(4.0)
+            else:
+                await asyncio.sleep(15.0)
 
     async def _supervise_librespot(self) -> None:
         """
@@ -3728,7 +3859,9 @@ class Orchestrator:
             "bridge": {
                 "state": self.bridge.state,
                 "volume": self.bridge.volume,
-                "jbl_ip": self.net.config.get("jbl_ip", self.bridge.jbl_ip),
+                "jbl_ip": self.bridge.jbl_ip or self.net.config.get("jbl_ip", DEFAULT_JBL_IP),
+                "speaker_online": self.bridge.speaker_online,
+                "speaker_ms": self.bridge.speaker_ms,
                 "last_error": self.bridge.last_error or self.soloist.last_error,
                 "flac_enabled": self.soloist.flac_enabled,
                 "display_name": self.display_name,
@@ -4837,6 +4970,21 @@ def create_app(orch: Orchestrator) -> web.Application:
         await orch.bridge.set_volume(vol)
         return web.json_response({"ok": True, "volume": vol})
 
+    async def handle_speaker_reconnect(_req: web.Request) -> web.Response:
+        ok = await orch.bridge.probe_speaker_health(
+            broadcast=True,
+            auto_resume_if_wanted=True,
+            force=True,
+        )
+        return web.json_response({
+            "ok": True,
+            "speaker_online": ok,
+            "speaker_ms": orch.bridge.speaker_ms,
+            "jbl_ip": orch.bridge.jbl_ip,
+            "state": orch.bridge.state,
+            "last_error": orch.bridge.last_error,
+        })
+
     async def handle_player_queue(req: web.Request) -> web.Response:
         orch._ensure_metadata_backfill_scheduled()
         q = orch.img_cache.rewrite_payload(orch.get_combined_queue())
@@ -5087,6 +5235,7 @@ def create_app(orch: Orchestrator) -> web.Application:
     app.router.add_post("/api/quality", handle_quality)
     app.router.add_post("/api/reauth", handle_reauth)
     app.router.add_post("/api/volume", handle_volume)
+    app.router.add_post("/api/speaker/reconnect", handle_speaker_reconnect)
     app.router.add_get("/api/context_tracks", handle_context_tracks_ready)
     app.router.add_get("/api/lyrics", handle_lyrics)
     app.router.add_get("/api/ls/player/queue", handle_player_queue)

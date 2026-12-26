@@ -122,6 +122,7 @@
       padding: 5px 12px;
       border-radius: 999px;
       max-width: 280px;
+      cursor: pointer;
     }
     .status-dot {
       width: 8px; height: 8px; border-radius: 50%;
@@ -130,6 +131,7 @@
     }
     .status-dot.live { background: var(--green); box-shadow: 0 0 10px var(--green); }
     .status-dot.warm { background: #f5a623; box-shadow: 0 0 8px rgba(245,166,35,0.65); }
+    .status-dot.offline { background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,0.65); }
     .speaker-text {
       display: flex; flex-direction: column; min-width: 0;
     }
@@ -3273,9 +3275,31 @@
       window._toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
     }
 
-    function showSpeakerStatusToast() {
-      const stTxt = document.getElementById('status-text')?.textContent || '待机';
-      toast(`🔊 JBL Authentics 200 · ${stTxt}`);
+    let _speakerProbeBusy = false;
+    async function showSpeakerStatusToast() {
+      const b = state.bridge || {};
+      const needProbe = b.state === 'DISCONNECTED' || b.speaker_online === false || Boolean(b.last_error);
+      if (!needProbe) {
+        const stTxt = document.getElementById('status-text')?.textContent || '已在线';
+        toast(`🔊 JBL Authentics 200 · ${stTxt}`);
+        return;
+      }
+      if (_speakerProbeBusy) return;
+      _speakerProbeBusy = true;
+      toast('🔄 正在探测 JBL Authentics 200 局域网状态...');
+      try {
+        const res = await api('/api/speaker/reconnect', { method: 'POST' });
+        if (res && res.speaker_online) {
+          const ms = res.speaker_ms ? ` · ${res.speaker_ms}ms` : '';
+          toast(`✓ JBL Authentics 200 已在线 (${res.jbl_ip || '10.11.30.239'}${ms})`);
+        } else {
+          toast(`⏳ 音响暂未上线 (${res?.jbl_ip || '10.11.30.239'})，Wi-Fi 恢复后将自动重连`);
+        }
+      } catch (e) {
+        toast('探测失败: ' + e.message);
+      } finally {
+        _speakerProbeBusy = false;
+      }
     }
 
     function showUserAccountToast() {
@@ -3635,9 +3659,21 @@
         'READY': ['warm', '已连接', '已就绪'],
         'FLUSHING': ['live', '正在切换曲目...', '切歌中'],
         'CONNECTING': ['warm', '正在连接音响...', '正在连接...'],
-        'DISCONNECTED': ['', state.status ? '待机' : '等待绑定账号', '待命'],
+        'DISCONNECTED': [
+          b.speaker_online === false || b.last_error
+            ? 'offline'
+            : (b.speaker_online === true ? 'warm' : ''),
+          b.speaker_online === false
+            ? '音响离线 · 等待重连'
+            : (b.speaker_online === true ? '已在线 · 待命' : (state.status ? '待机' : '等待绑定账号')),
+          b.speaker_online === false ? '已离线' : (b.speaker_online === true ? '已在线' : '待命'),
+        ],
       };
-      const [cls, label, shortLbl] = map[b.state] || ['', '待机', '待命'];
+      let [cls, label, shortLbl] = map[b.state] || ['', '待机', '待命'];
+      if (b.last_error && b.state === 'DISCONNECTED') {
+        cls = 'offline';
+        shortLbl = '已离线';
+      }
       if (cls) dot.classList.add(cls);
       if (pill) pill.classList.toggle('is-live', cls === 'live');
       txt.textContent = b.last_error ? b.last_error : label;
