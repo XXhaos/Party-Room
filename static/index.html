@@ -3113,13 +3113,17 @@
           <input id="net-fallback-gw" class="net-input" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="10.11.30.1" />
         </div>
       </div>
+      <div class="net-field">
+        <label>容器 DNS（逗号分隔）</label>
+        <input id="net-dns" class="net-input" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="223.5.5.5, 119.29.29.29" />
+      </div>
       <div class="net-grid-2">
         <div class="net-field">
-          <label>容器 DNS（逗号分隔）</label>
-          <input id="net-dns" class="net-input" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="223.5.5.5, 119.29.29.29" />
+          <label>JBL 音响有线固定 IP（优先）</label>
+          <input id="net-jbl-eth-ip" class="net-input" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="10.11.30.240" />
         </div>
         <div class="net-field">
-          <label>JBL 音响局域网 IP</label>
+          <label>JBL 音响 Wi-Fi 固定 IP（自动切换）</label>
           <input id="net-jbl-ip" class="net-input" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="10.11.30.239" />
         </div>
       </div>
@@ -3275,25 +3279,36 @@
       window._toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
     }
 
+    function speakerLinkLabel(link) {
+      if (link === 'ethernet') return '有线';
+      if (link === 'wifi') return 'Wi-Fi';
+      return '';
+    }
+
     let _speakerProbeBusy = false;
     async function showSpeakerStatusToast() {
       const b = state.bridge || {};
       const needProbe = b.state === 'DISCONNECTED' || b.speaker_online === false || Boolean(b.last_error);
       if (!needProbe) {
         const stTxt = document.getElementById('status-text')?.textContent || '已在线';
-        toast(`🔊 JBL Authentics 200 · ${stTxt}`);
+        const link = speakerLinkLabel(b.speaker_link);
+        const ms = b.speaker_ms ? ` · ${b.speaker_ms}ms` : '';
+        const detail = [link, b.jbl_ip].filter(Boolean).join(' ');
+        toast(`🔊 JBL Authentics 200 · ${stTxt}${detail ? ` (${detail}${ms})` : ''}`);
         return;
       }
       if (_speakerProbeBusy) return;
       _speakerProbeBusy = true;
-      toast('🔄 正在探测 JBL Authentics 200 局域网状态...');
+      toast('🔄 正在探测 JBL Authentics 200 有线/Wi-Fi 状态...');
       try {
         const res = await api('/api/speaker/reconnect', { method: 'POST' });
         if (res && res.speaker_online) {
+          const link = speakerLinkLabel(res.speaker_link);
           const ms = res.speaker_ms ? ` · ${res.speaker_ms}ms` : '';
-          toast(`✓ JBL Authentics 200 已在线 (${res.jbl_ip || '10.11.30.239'}${ms})`);
+          const detail = [link, res.jbl_ip || '10.11.30.240'].filter(Boolean).join(' ');
+          toast(`✓ JBL Authentics 200 已在线 (${detail}${ms})`);
         } else {
-          toast(`⏳ 音响暂未上线 (${res?.jbl_ip || '10.11.30.239'})，Wi-Fi 恢复后将自动重连`);
+          toast(`⏳ 音响暂未上线 (${res?.jbl_ip || '10.11.30.240'})，网络恢复后将自动重连`);
         }
       } catch (e) {
         toast('探测失败: ' + e.message);
@@ -3653,30 +3668,32 @@
       const sideState = document.getElementById('np-side-state');
       dot.className = 'status-dot';
 
+      const linkTag = speakerLinkLabel(b.speaker_link);
+      const linkPrefix = linkTag ? `${linkTag} · ` : '';
       const map = {
-        'STREAMING': ['live', '正在播放', '播放中'],
-        'STANDBY': ['warm', '已连接 · 待机中', '音响待机'],
-        'READY': ['warm', '已连接', '已就绪'],
+        'STREAMING': ['live', linkTag ? `正在播放 · ${linkTag}` : '正在播放', '播放中'],
+        'STANDBY': ['warm', `${linkPrefix}待机中`, '音响待机'],
+        'READY': ['warm', `${linkPrefix}已连接`, '已就绪'],
         'FLUSHING': ['live', '正在切换曲目...', '切歌中'],
         'CONNECTING': ['warm', '正在连接音响...', '正在连接...'],
         'DISCONNECTED': [
-          b.speaker_online === false || b.last_error
+          b.speaker_online === false
             ? 'offline'
-            : (b.speaker_online === true ? 'warm' : ''),
+            : (b.speaker_online === true ? 'warm' : (b.last_error ? 'offline' : '')),
           b.speaker_online === false
             ? '音响离线 · 等待重连'
-            : (b.speaker_online === true ? '已在线 · 待命' : (state.status ? '待机' : '等待绑定账号')),
-          b.speaker_online === false ? '已离线' : (b.speaker_online === true ? '已在线' : '待命'),
+            : (b.speaker_online === true ? `${linkPrefix}已在线` : (state.status ? '待机' : '等待绑定账号')),
+          b.speaker_online === false ? '已离线' : (b.speaker_online === true ? (linkTag || '已在线') : '待命'),
         ],
       };
       let [cls, label, shortLbl] = map[b.state] || ['', '待机', '待命'];
-      if (b.last_error && b.state === 'DISCONNECTED') {
+      if (b.last_error && b.state === 'DISCONNECTED' && b.speaker_online !== true) {
         cls = 'offline';
         shortLbl = '已离线';
       }
       if (cls) dot.classList.add(cls);
       if (pill) pill.classList.toggle('is-live', cls === 'live');
-      txt.textContent = b.last_error ? b.last_error : label;
+      txt.textContent = (b.last_error && b.speaker_online !== true) ? b.last_error : label;
       sideState.textContent = shortLbl;
 
       if (!state.switchingQuality) {
@@ -6561,6 +6578,7 @@
         default_gateway: document.getElementById('net-default-gw').value.trim(),
         fallback_gateway: document.getElementById('net-fallback-gw').value.trim(),
         dns_servers: document.getElementById('net-dns').value.trim(),
+        jbl_eth_ip: document.getElementById('net-jbl-eth-ip').value.trim(),
         jbl_ip: document.getElementById('net-jbl-ip').value.trim(),
         auto_fallback: document.getElementById('net-auto-fallback').checked,
       };
@@ -6582,6 +6600,7 @@
       document.getElementById('net-default-gw').value = cfg.default_gateway || '10.11.30.1';
       document.getElementById('net-fallback-gw').value = cfg.fallback_gateway || '10.11.30.1';
       document.getElementById('net-dns').value = (cfg.dns_servers || []).join(', ');
+      document.getElementById('net-jbl-eth-ip').value = cfg.jbl_eth_ip || '10.11.30.240';
       document.getElementById('net-jbl-ip').value = cfg.jbl_ip || '10.11.30.239';
       document.getElementById('net-auto-fallback').checked = cfg.auto_fallback !== false;
 
@@ -6641,8 +6660,10 @@
         const spBadge = res.spotify_ok
           ? `<span style="color:#1ed760;">✓ Spotify 连通 (${res.spotify_ms} ms)</span>`
           : `<span style="color:#ff5c6c;">✗ Spotify 失败 (${esc(res.spotify_detail)})</span>`;
+        const linkLbl = speakerLinkLabel(res.speaker_link);
+        const jblDetail = [linkLbl, res.speaker_ip].filter(Boolean).join(' ');
         const jblBadge = res.speaker_ok
-          ? `<span style="color:#1ed760;">✓ JBL 音响在线 (${res.speaker_ms} ms)</span>`
+          ? `<span style="color:#1ed760;">✓ JBL 音响在线 (${esc(jblDetail)} · ${res.speaker_ms} ms)</span>`
           : `<span style="color:#ff5c6c;">✗ JBL 音响 (${esc(res.speaker_ip)}:7000) 未响应</span>`;
         const pxBadge = res.proxy_enabled
           ? (res.proxy_ok

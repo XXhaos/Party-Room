@@ -87,8 +87,11 @@ WIFI_SHARE_PATH = DATA_DIR / "wifi_share.json"
 VOLUME_STATE_PATH = DATA_DIR / "volume_state.json"
 
 DEFAULT_JBL_IP = os.environ.get("JBL_IP", "10.11.30.239")
+DEFAULT_JBL_ETH_IP = os.environ.get("JBL_ETH_IP", "10.11.30.240")
 DEFAULT_JBL_PORT = int(os.environ.get("JBL_PORT", "7000"))
 DEFAULT_JBL_MDNS_HOST = "audiocast_cb6d.local."
+DEFAULT_JBL_ETH_MAC = os.environ.get("JBL_ETH_MAC", "e8:09:59:0d:f2:6d").strip().lower()
+DEFAULT_JBL_WIFI_MAC = os.environ.get("JBL_WIFI_MAC", "0c:91:60:9a:cb:6d").strip().lower()
 JBL_AIRPLAY_TXT = (
     "acl=0 deviceid=E8:09:59:0D:F2:6D features=0xC05F8A00,0x801C340 "
     "fex=AIpfwEDDAQgQIQ rsf=0x4 fv=p20.26-24-31-50-00 flags=0x4 "
@@ -230,24 +233,164 @@ def _mdns_query_ipv4(hostname: str, bind_ip: str, timeout: float = 1.2) -> str |
     return None
 
 
-async def resolve_jbl_ip_status(configured_ip: str, lan_ip: str) -> tuple[str, bool, int | None]:
-    """Verify configured JBL IP first; fall back to mDNS lookup if speaker IP ever changed.
-    Returns (ip, reachable, latency_ms)."""
+def _lookup_neighbor_mac(ip: str) -> str:
+    """Read peer L2 MAC from Linux /proc/net/arp (zero subprocess, <0.1ms) after TCP connect."""
+    if not ip:
+        return ""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            for line in Path("/proc/net/arp").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 4 and parts[0] == ip and parts[3] != "00:00:00:00:00:00":
+                    return parts[3].strip().lower()
+    return ""
+
+
+def detect_jbl_link_type(ip: str, eth_ip: str = DEFAULT_JBL_ETH_IP, wifi_ip: str = DEFAULT_JBL_IP) -> str:
+    """Identify whether JBL Authentics 200 is currently reached over Ethernet or Wi-Fi."""
+    if not ip:
+        return ""
+    mac = _lookup_neighbor_mac(ip)
+    if mac:
+        if DEFAULT_JBL_ETH_MAC and mac == DEFAULT_JBL_ETH_MAC:
+            return "ethernet"
+        if DEFAULT_JBL_WIFI_MAC and mac == DEFAULT_JBL_WIFI_MAC:
+            return "wifi"
+    if eth_ip and ip == eth_ip:
+        return "ethernet"
+    if wifi_ip and ip == wifi_ip:
+        return "wifi"
+    return "lan"
+
+
+def get_jbl_candidate_ips(cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return deduplicated JBL IPv4 candidates in priority order (Ethernet first, then Wi-Fi)."""
+    c = cfg or {}
+    raw_items: list[str] = []
+    for key, fallback in (("jbl_eth_ip", DEFAULT_JBL_ETH_IP), ("jbl_ip", DEFAULT_JBL_IP)):
+        val = str(c.get(key, fallback) or "").strip()
+        if val:
+            raw_items.extend(x.strip() for x in re.split(r"[,;\s]+", val) if x.strip())
+    out: list[str] = []
+    for ip in raw_items:
+        if _is_valid_ipv4(ip) and ip not in out:
+            out.append(ip)
+    if not out:
+        out.append(DEFAULT_JBL_IP)
+    return out
+
+
+async def _probe_single_jbl_ip(ip: str, lan_ip: str, timeout: float = 0.6) -> tuple[str, bool, int | None]:
     t0 = time.monotonic()
-    ok = await asyncio.to_thread(is_tcp_reachable, configured_ip, DEFAULT_JBL_PORT, 0.65, lan_ip)
+    ok = await asyncio.to_thread(is_tcp_reachable, ip, DEFAULT_JBL_PORT, timeout, lan_ip)
     if ok:
-        return configured_ip, True, max(1, int((time.monotonic() - t0) * 1000))
+        return ip, True, max(1, int((time.monotonic() - t0) * 1000))
+    return ip, False, None
+
+
+async def resolve_jbl_ip_status(
+    configured_ips: str | list[str],
+    lan_ip: str,
+    *,
+    active_ip: str | None = None,
+    eth_ip: str = DEFAULT_JBL_ETH_IP,
+    wifi_ip: str = DEFAULT_JBL_IP,
+    prefer_priority: bool = False,
+) -> tuple[str, bool, int | None, str]:
+    """
+    Fast multi-NIC JBL speaker resolver (Ethernet + Wi-Fi + mDNS fallback):
+      1. Steady state: probe the last known active IP first (~1-5ms, zero timeout on inactive NIC).
+      2. Failover / boot / manual refresh: probe all candidate fixed IPs in parallel, preferring
+         Ethernet over Wi-Fi if both respond simultaneously, cancelling slower offline probes early.
+      3. Final fallback: mDNS lookup (`audiocast_cb6d.local.`) for dynamic DHCP addresses.
+    Returns (ip, reachable, latency_ms, link_type).
+    """
+    if isinstance(configured_ips, str):
+        candidates = [configured_ips] if _is_valid_ipv4(configured_ips) else [DEFAULT_JBL_IP]
+    else:
+        candidates = [ip for ip in configured_ips if _is_valid_ipv4(ip)] or [DEFAULT_JBL_IP]
+
+    valid_active = active_ip if (active_ip and _is_valid_ipv4(active_ip)) else None
+
+    # 1. Fast path: stay on currently active IP without wasting time probing offline NICs
+    if valid_active and not prefer_priority:
+        ip, ok, ms = await _probe_single_jbl_ip(valid_active, lan_ip, timeout=0.55)
+        if ok:
+            link = await asyncio.to_thread(detect_jbl_link_type, ip, eth_ip, wifi_ip)
+            return ip, True, ms, link
+
+    # 2. Parallel probe across candidate fixed IPs (Ethernet priority first)
+    probe_list: list[str] = []
+    for ip in candidates:
+        if (prefer_priority or ip != valid_active) and ip not in probe_list:
+            probe_list.append(ip)
+    if prefer_priority and valid_active and valid_active not in probe_list:
+        probe_list.append(valid_active)
+
+    if probe_list:
+        tasks = [
+            asyncio.create_task(_probe_single_jbl_ip(ip, lan_ip, timeout=0.6))
+            for ip in probe_list
+        ]
+        idx_map = {t: idx for idx, t in enumerate(tasks)}
+        pending: set[asyncio.Task[tuple[str, bool, int | None]]] = set(tasks)
+        best: tuple[int, str, int | None] | None = None
+        grace_deadline: float | None = None
+        try:
+            while pending:
+                wait_timeout: float | None = None
+                if grace_deadline is not None:
+                    wait_timeout = max(0.0, grace_deadline - time.monotonic())
+                    if wait_timeout <= 0.0:
+                        break
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                for t in done:
+                    idx = idx_map[t]
+                    ip, ok, ms = t.result()
+                    if ok and (best is None or idx < best[0]):
+                        best = (idx, ip, ms)
+                        if idx == 0:
+                            # Highest-priority NIC (Ethernet) is reachable; cancel remaining offline probes immediately
+                            grace_deadline = 0.0
+                            break
+                        # Lower-priority NIC responded; give higher-priority NICs a tiny 120ms grace window
+                        higher_pending = any(idx_map[p] < idx for p in pending)
+                        grace_deadline = (time.monotonic() + 0.12) if higher_pending else 0.0
+                if grace_deadline == 0.0:
+                    break
+        finally:
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if best is not None:
+            _, win_ip, win_ms = best
+            link = await asyncio.to_thread(detect_jbl_link_type, win_ip, eth_ip, wifi_ip)
+            return win_ip, True, win_ms, link
+
+    # 3. mDNS fallback (e.g. before DHCP renewal migrates a dynamic address to its static lease)
     found = await asyncio.to_thread(_mdns_query_ipv4, DEFAULT_JBL_MDNS_HOST, lan_ip, 1.2)
-    if found:
-        t1 = time.monotonic()
-        if await asyncio.to_thread(is_tcp_reachable, found, DEFAULT_JBL_PORT, 0.65, lan_ip):
-            log.info("Resolved JBL speaker via mDNS at %s", found)
-            return found, True, max(1, int((time.monotonic() - t1) * 1000))
-    return configured_ip, False, None
+    if found and _is_valid_ipv4(found):
+        _, ok, ms = await _probe_single_jbl_ip(found, lan_ip, timeout=0.6)
+        if ok:
+            link = await asyncio.to_thread(detect_jbl_link_type, found, eth_ip, wifi_ip)
+            if found != valid_active:
+                log.info("Resolved JBL speaker via mDNS at %s (%s, %sms)", found, link or "lan", ms)
+            return found, True, ms, link
+
+    fallback_ip = valid_active or candidates[0]
+    return fallback_ip, False, None, ""
 
 
-async def resolve_jbl_ip(configured_ip: str, lan_ip: str) -> str:
-    ip, _, _ = await resolve_jbl_ip_status(configured_ip, lan_ip)
+async def resolve_jbl_ip(configured_ip: str | list[str], lan_ip: str) -> str:
+    ip, _, _, _ = await resolve_jbl_ip_status(configured_ip, lan_ip)
     return ip
 
 
@@ -295,6 +438,7 @@ class NetworkManager:
             "dns_servers": ["223.5.5.5", "119.29.29.29"],
             "auto_fallback": True,
             "jbl_ip": DEFAULT_JBL_IP,
+            "jbl_eth_ip": DEFAULT_JBL_ETH_IP,
         }
 
     def can_manage_gateway(self) -> bool:
@@ -353,7 +497,11 @@ class NetworkManager:
 
         jbl_ip = str(raw.get("jbl_ip", base["jbl_ip"]) or DEFAULT_JBL_IP).strip()
         if not _is_valid_ipv4(jbl_ip):
-            raise ValueError(f"无效的音响 IPv4 地址: {jbl_ip}")
+            raise ValueError(f"无效的音响 Wi-Fi IPv4 地址: {jbl_ip}")
+
+        jbl_eth_ip = str(raw.get("jbl_eth_ip", base.get("jbl_eth_ip", DEFAULT_JBL_ETH_IP)) or "").strip()
+        if jbl_eth_ip and not _is_valid_ipv4(jbl_eth_ip):
+            raise ValueError(f"无效的音响有线 IPv4 地址: {jbl_eth_ip}")
 
         raw_dns = raw.get("dns_servers", base["dns_servers"])
         if isinstance(raw_dns, str):
@@ -379,6 +527,7 @@ class NetworkManager:
             "dns_servers": dns_list[:4],
             "auto_fallback": bool(raw.get("auto_fallback", base.get("auto_fallback", True))),
             "jbl_ip": jbl_ip,
+            "jbl_eth_ip": jbl_eth_ip,
         }
 
     def save(self) -> None:
@@ -653,9 +802,10 @@ class AirPlayBridge:
         self._start_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._reader_tasks: list[asyncio.Task[None]] = []
-        self.jbl_ip: str = DEFAULT_JBL_IP
+        self.jbl_ip: str = ""
         self.speaker_online: bool | None = None
         self.speaker_ms: int | None = None
+        self.speaker_link: str = ""
         self.last_error: str | None = None
         self._next_connect_retry_mono: float = 0.0
 
@@ -872,23 +1022,42 @@ class AirPlayBridge:
             if self.state == "CONNECTING" and not force:
                 return bool(self.speaker_online)
 
-            cfg_jbl_ip = self.orch.net.config.get("jbl_ip", DEFAULT_JBL_IP)
-            lan_ip, _ = get_lan_ip_and_iface(cfg_jbl_ip)
-            resolved_ip, reachable, ms = await resolve_jbl_ip_status(cfg_jbl_ip, lan_ip)
-            self.jbl_ip = resolved_ip
-
+            cfg = self.orch.net.config
+            candidates = get_jbl_candidate_ips(cfg)
+            wifi_ip = str(cfg.get("jbl_ip", DEFAULT_JBL_IP) or DEFAULT_JBL_IP)
+            eth_ip = str(cfg.get("jbl_eth_ip", DEFAULT_JBL_ETH_IP) or "")
+            lan_ip, _ = get_lan_ip_and_iface(self.jbl_ip or candidates[0])
+            prev_ip = self.jbl_ip
+            prev_link = self.speaker_link
             prev_online = self.speaker_online
             prev_err = self.last_error
+
+            resolved_ip, reachable, ms, link = await resolve_jbl_ip_status(
+                candidates,
+                lan_ip,
+                active_ip=self.jbl_ip or None,
+                eth_ip=eth_ip,
+                wifi_ip=wifi_ip,
+                prefer_priority=force,
+            )
+            self.jbl_ip = resolved_ip
 
             if reachable:
                 self.speaker_online = True
                 self.speaker_ms = ms
+                self.speaker_link = link
                 self.last_error = None
                 self._next_connect_retry_mono = 0.0
-                changed = (prev_online is not True) or (prev_err is not None)
+                changed = (
+                    (prev_online is not True)
+                    or (prev_err is not None)
+                    or (prev_ip != resolved_ip)
+                    or (prev_link != link)
+                )
                 if changed:
                     log.info(
-                        "JBL Authentics 200 (%s:%d) is online (%sms); cleared stale offline state",
+                        "JBL Authentics 200 online via %s (%s:%d, %sms)",
+                        link or "lan",
                         resolved_ip,
                         DEFAULT_JBL_PORT,
                         ms if ms is not None else "?",
@@ -906,10 +1075,10 @@ class AirPlayBridge:
 
             self.speaker_online = False
             self.speaker_ms = None
-            offline_msg = f"音响离线 ({resolved_ip})，等待 Wi-Fi 恢复自动重连"
+            offline_msg = f"音响离线 ({resolved_ip})，等待网络恢复自动重连"
             if not self.last_error or "超时" in self.last_error or "离线" in self.last_error or "失败" in self.last_error:
                 self.last_error = offline_msg
-            if broadcast and (prev_online is not False or prev_err != self.last_error):
+            if broadcast and (prev_online is not False or prev_err != self.last_error or prev_ip != resolved_ip):
                 await self.orch.broadcast_bridge_state()
             return False
 
@@ -924,14 +1093,23 @@ class AirPlayBridge:
         os.mkfifo(CMD_FIFO_PATH, 0o600)
         self.cmd_fd = os.open(str(CMD_FIFO_PATH), os.O_RDWR | os.O_NONBLOCK)
 
-        cfg_jbl_ip = self.orch.net.config.get("jbl_ip", DEFAULT_JBL_IP)
-        lan_ip, _ = get_lan_ip_and_iface(cfg_jbl_ip)
-        self.jbl_ip, reachable, ms = await resolve_jbl_ip_status(cfg_jbl_ip, lan_ip)
+        cfg = self.orch.net.config
+        candidates = get_jbl_candidate_ips(cfg)
+        wifi_ip = str(cfg.get("jbl_ip", DEFAULT_JBL_IP) or DEFAULT_JBL_IP)
+        eth_ip = str(cfg.get("jbl_eth_ip", DEFAULT_JBL_ETH_IP) or "")
+        lan_ip, _ = get_lan_ip_and_iface(self.jbl_ip or candidates[0])
+        self.jbl_ip, reachable, ms, link = await resolve_jbl_ip_status(
+            candidates,
+            lan_ip,
+            active_ip=self.jbl_ip or None,
+            eth_ip=eth_ip,
+            wifi_ip=wifi_ip,
+        )
         if not reachable:
             self.speaker_online = False
             self.speaker_ms = None
             self.state = "DISCONNECTED"
-            self.last_error = f"音响离线 ({self.jbl_ip})，等待 Wi-Fi 恢复自动重连"
+            self.last_error = f"音响离线 ({self.jbl_ip})，等待网络恢复自动重连"
             self._next_connect_retry_mono = time.monotonic() + 4.0
             log.warning("%s", self.last_error)
             await self.orch.broadcast_bridge_state()
@@ -939,6 +1117,7 @@ class AirPlayBridge:
 
         self.speaker_online = True
         self.speaker_ms = ms
+        self.speaker_link = link
         self.connected_ev.clear()
         self.clock_ready_ev.clear()
         self.audio_ready_ev.clear()
@@ -3859,9 +4038,10 @@ class Orchestrator:
             "bridge": {
                 "state": self.bridge.state,
                 "volume": self.bridge.volume,
-                "jbl_ip": self.bridge.jbl_ip or self.net.config.get("jbl_ip", DEFAULT_JBL_IP),
+                "jbl_ip": self.bridge.jbl_ip or self.net.config.get("jbl_eth_ip") or self.net.config.get("jbl_ip", DEFAULT_JBL_IP),
                 "speaker_online": self.bridge.speaker_online,
                 "speaker_ms": self.bridge.speaker_ms,
+                "speaker_link": self.bridge.speaker_link,
                 "last_error": self.bridge.last_error or self.soloist.last_error,
                 "flac_enabled": self.soloist.flac_enabled,
                 "display_name": self.display_name,
@@ -4001,12 +4181,19 @@ class Orchestrator:
             )
             proxy_ms = round((time.monotonic() - t0) * 1000)
 
-        # Test JBL speaker on LAN
-        jbl_ip = cfg.get("jbl_ip", DEFAULT_JBL_IP)
-        lan_ip = get_lan_ip(jbl_ip)
-        t_spk = time.monotonic()
-        speaker_ok = await asyncio.to_thread(is_tcp_reachable, jbl_ip, DEFAULT_JBL_PORT, 1.0, lan_ip)
-        speaker_ms = round((time.monotonic() - t_spk) * 1000)
+        # Test JBL speaker on LAN (Ethernet + Wi-Fi dual-IP + mDNS fallback)
+        candidates = get_jbl_candidate_ips(cfg)
+        wifi_ip = str(cfg.get("jbl_ip", DEFAULT_JBL_IP) or DEFAULT_JBL_IP)
+        eth_ip = str(cfg.get("jbl_eth_ip", DEFAULT_JBL_ETH_IP) or "")
+        lan_ip = get_lan_ip(self.bridge.jbl_ip or candidates[0])
+        speaker_ip, speaker_ok, speaker_ms, speaker_link = await resolve_jbl_ip_status(
+            candidates,
+            lan_ip,
+            active_ip=self.bridge.jbl_ip or None,
+            eth_ip=eth_ip,
+            wifi_ip=wifi_ip,
+            prefer_priority=True,
+        )
 
         # Test Spotify HTTPS endpoint via effective proxy (or direct if proxy disabled / auto-fallback)
         use_proxy = proxy_url if (proxy_url and (proxy_ok or not cfg.get("auto_fallback", True))) else None
@@ -4054,7 +4241,8 @@ class Orchestrator:
             "spotify_detail": spotify_detail,
             "speaker_ok": speaker_ok,
             "speaker_ms": speaker_ms,
-            "speaker_ip": jbl_ip,
+            "speaker_ip": speaker_ip,
+            "speaker_link": speaker_link,
         }
 
     async def fetch_spotify_home(self, facet: str = "music-chip", force_refresh: bool = False) -> dict[str, Any]:
@@ -4788,6 +4976,7 @@ def create_app(orch: Orchestrator) -> web.Application:
         if orch.soloist.is_configured:
             await orch.soloist.restart_daemon()
         await orch.probe_and_update_net_health(broadcast=False)
+        await orch.bridge.probe_speaker_health(broadcast=False, auto_resume_if_wanted=False, force=True)
         await orch.broadcast_bridge_state()
         resp = orch.net.status_dict()
         resp["net_health"] = orch._net_health
@@ -4980,6 +5169,7 @@ def create_app(orch: Orchestrator) -> web.Application:
             "ok": True,
             "speaker_online": ok,
             "speaker_ms": orch.bridge.speaker_ms,
+            "speaker_link": orch.bridge.speaker_link,
             "jbl_ip": orch.bridge.jbl_ip,
             "state": orch.bridge.state,
             "last_error": orch.bridge.last_error,
